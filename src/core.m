@@ -352,39 +352,6 @@ NSString *editableToRawText(NSString *edited) {
 // CloudKit sync health check + Notes.app lifecycle helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Returns YES if Notes.app has notes that have been pending upload for longer
-// than the given number of seconds — a reliable signal that the CloudKit sync
-// engine is broken (e.g. after an iCloud settings toggle clears the account
-// registration).  Uses a separate read-only sqlite3 connection so it doesn't
-// interfere with the ICNoteContext WAL connection.
-static BOOL notesSyncIsStuckForSeconds(NSInteger seconds) {
-    NSString *dbPath = [NSHomeDirectory() stringByAppendingPathComponent:
-        @"Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"];
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2([dbPath UTF8String], &db,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
-        return NO;
-
-    // ZMODIFICATIONDATE is stored as CoreData CFAbsoluteTime (seconds since
-    // 2001-01-01). Unix epoch offset = 978307200.
-    NSString *sql = [NSString stringWithFormat:
-        @"SELECT count(*) FROM ZICCLOUDSTATE cs "
-        @"JOIN ZICCLOUDSYNCINGOBJECT z ON z.ZCLOUDSTATE = cs.Z_PK "
-        @"WHERE cs.ZCURRENTLOCALVERSION > 0 "
-        @"AND cs.ZCURRENTLOCALVERSION > cs.ZLATESTVERSIONSYNCEDTOCLOUD "
-        @"AND z.ZMODIFICATIONDATE < (strftime('%%s','now') - 978307200 - %ld)",
-        (long)seconds];
-
-    sqlite3_stmt *stmt = NULL;
-    BOOL stuck = NO;
-    if (sqlite3_prepare_v2(db, [sql UTF8String], -1, &stmt, NULL) == SQLITE_OK) {
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            stuck = sqlite3_column_int(stmt, 0) > 0;
-        sqlite3_finalize(stmt);
-    }
-    sqlite3_close(db);
-    return stuck;
-}
 
 static BOOL isNotesRunning(void) {
     NSTask *t = [[NSTask alloc] init];
@@ -447,14 +414,14 @@ BOOL saveContext(void) {
         ((void (*)(id, SEL))objc_msgSend)(
             coord, NSSelectorFromString(@"postEditorExtensionDidSaveNotification"));
 
-    // Broken-sync recovery: if Notes.app is running but has notes that have been
-    // pending upload for > 90 seconds, its CloudKit sync engine is stalled (e.g.
-    // after an iCloud settings change clears the account registration). In that
-    // case fall back to kill+restart so Notes re-registers and flushes the queue.
-    if (isNotesRunning() && notesSyncIsStuckForSeconds(90)) {
-        fprintf(stderr, "Warning: Notes.app CloudKit sync is stalled "
-                        "(pending uploads older than 90s). "
-                        "Restarting Notes to recover...\n");
+    // CloudKit sync guarantee: if Notes.app is running, its in-memory CloudKit
+    // engine may be in any state (healthy, stalled, or mid-flight from a prior
+    // write). Rather than relying on the engine being healthy and detecting
+    // failure after the fact, always kill+restart Notes so it loads fresh from
+    // disk, picks up this write, and syncs with a known-good engine state.
+    // If Notes is not running, the CoreData remote change notification above is
+    // sufficient — Notes will sync the change when it next opens.
+    if (isNotesRunning()) {
         killNotes();
         openNotes();
     }
