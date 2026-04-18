@@ -352,6 +352,37 @@ NSString *editableToRawText(NSString *edited) {
 // CloudKit sync health check + Notes.app lifecycle helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Returns YES if Notes.app has notes pending upload whose modification date is
+// older than the given number of seconds — meaning Notes had enough time to
+// upload them but didn't, which reliably signals a broken CloudKit sync engine.
+// Uses a separate read-only sqlite3 connection to avoid WAL interference.
+static BOOL notesSyncIsStuckForSeconds(NSInteger seconds) {
+    NSString *dbPath = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"];
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2([dbPath UTF8String], &db,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
+        return NO;
+
+    // ZMODIFICATIONDATE is CoreData CFAbsoluteTime (seconds since 2001-01-01).
+    NSString *sql = [NSString stringWithFormat:
+        @"SELECT count(*) FROM ZICCLOUDSTATE cs "
+        @"JOIN ZICCLOUDSYNCINGOBJECT z ON z.ZCLOUDSTATE = cs.Z_PK "
+        @"WHERE cs.ZCURRENTLOCALVERSION > 0 "
+        @"AND cs.ZCURRENTLOCALVERSION > cs.ZLATESTVERSIONSYNCEDTOCLOUD "
+        @"AND z.ZMODIFICATIONDATE < (strftime('%%s','now') - 978307200 - %ld)",
+        (long)seconds];
+
+    sqlite3_stmt *stmt = NULL;
+    BOOL stuck = NO;
+    if (sqlite3_prepare_v2(db, [sql UTF8String], -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            stuck = sqlite3_column_int(stmt, 0) > 0;
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return stuck;
+}
 
 static BOOL isNotesRunning(void) {
     NSTask *t = [[NSTask alloc] init];
@@ -384,14 +415,22 @@ static void openNotes(void) {
 }
 
 BOOL saveContext(void) {
-    // Use saveImmediately — the no-arg save on ICNoteContext preserves CloudKit
-    // dirty flags (needsToBePushedToCloud), while save: can clear them.
-    //
-    // Normal sync path: NoteStore.sqlite is opened with NSPersistentHistoryTracking
-    // and NSPersistentStoreRemoteChangeNotificationPostOptionKey both set. CoreData
-    // automatically posts NSPersistentStoreRemoteChangeNotification to Notes.app's
-    // ICManagedObjectContextUpdater after our write, which merges our changes into
-    // Notes.app's in-memory model so the CloudKit engine can push them to iCloud.
+    // Pre-write engine check: if Notes.app is running but has notes that have
+    // been pending upload for more than 10 seconds, its CloudKit sync engine is
+    // broken. Recover BEFORE writing so cider's write gets a clean engine.
+    // 10s is enough time for a healthy engine to have queued any prior changes;
+    // using modification date (set at edit time) means we catch stalls quickly
+    // without false-positives from in-flight uploads of brand-new edits.
+    if (isNotesRunning() && notesSyncIsStuckForSeconds(10)) {
+        fprintf(stderr, "Warning: Notes.app CloudKit sync engine is stalled — "
+                        "restarting before write to ensure sync.\n");
+        killNotes();
+        // Brief pause so Notes fully releases the WAL before we write.
+        [NSThread sleepForTimeInterval:0.3];
+    }
+
+    // Use saveImmediately — preserves CloudKit dirty flags (needsToBePushedToCloud)
+    // unlike save: which can clear them.
     BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(
         g_ctx, NSSelectorFromString(@"saveImmediately"));
     if (!ok) {
@@ -405,8 +444,11 @@ BOOL saveContext(void) {
 
     if (!ok) return NO;
 
-    // Belt-and-suspenders: post the editor-extension notification, which triggers
-    // Notes.app's registered handler to call requestUpdate on its context updater.
+    // Post the remote change notification so Notes.app's ICManagedObjectContextUpdater
+    // merges cider's write into its in-memory model and queues a CloudKit upload.
+    // NoteStore.sqlite is opened with NSPersistentHistoryTracking and
+    // NSPersistentStoreRemoteChangeNotificationPostOptionKey both set, so CoreData
+    // fires this automatically; the explicit notify_post is belt-and-suspenders.
     notify_post("ICEditorExtensionDidSaveNotification");
     id coord = ((id (*)(id, SEL))objc_msgSend)(
         g_ctx, NSSelectorFromString(@"crossProcessChangeCoordinator"));
@@ -414,17 +456,9 @@ BOOL saveContext(void) {
         ((void (*)(id, SEL))objc_msgSend)(
             coord, NSSelectorFromString(@"postEditorExtensionDidSaveNotification"));
 
-    // CloudKit sync guarantee: if Notes.app is running, its in-memory CloudKit
-    // engine may be in any state (healthy, stalled, or mid-flight from a prior
-    // write). Rather than relying on the engine being healthy and detecting
-    // failure after the fact, always kill+restart Notes so it loads fresh from
-    // disk, picks up this write, and syncs with a known-good engine state.
-    // If Notes is not running, the CoreData remote change notification above is
-    // sufficient — Notes will sync the change when it next opens.
-    if (isNotesRunning()) {
-        killNotes();
+    // If we killed Notes above, restart it now so it loads from disk and syncs.
+    if (!isNotesRunning())
         openNotes();
-    }
 
     return YES;
 }
