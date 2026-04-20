@@ -2674,6 +2674,12 @@ int cmdFolderCreate(NSString *name, NSString *parentName) {
             folder, NSSelectorFromString(@"setParent:"), parent);
     }
 
+    // Mark the folder as modified so needsToBePushedToCloud = YES, matching what
+    // folder rename does. Without this, processPendingCloudObjects skips the new
+    // folder and it never reaches CloudKit.
+    ((void (*)(id, SEL, id))objc_msgSend)(
+        folder, NSSelectorFromString(@"updateChangeCountWithReason:"), @"create");
+
     if (!saveContext()) return 1;
     printf("Created folder: \"%s\"", [name UTF8String]);
     if (parentName) printf(" (in \"%s\")", [parentName UTF8String]);
