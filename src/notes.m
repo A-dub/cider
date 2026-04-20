@@ -1152,12 +1152,36 @@ void cmdNotesDelete(NSUInteger idx) {
         return;
     }
 
-    ((void (*)(id, SEL, id))objc_msgSend)(
-        note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"delete");
-    ((void (*)(id, SEL))objc_msgSend)(
-        note, NSSelectorFromString(@"deleteFromLocalDatabase"));
+    // Mark the note for CloudKit deletion. markForDeletion sets ZMARKEDFORDELETION=YES
+    // on the ICCloudSyncingObject row while leaving the Core Data record intact.
+    // processPendingCloudObjects (called inside saveContext) then finds objects where
+    // needsToBeDeletedFromCloud returns YES (= markedForDeletion && isInCloud) and
+    // enqueues a CKModifyRecordsOperation with the note's record ID in the delete
+    // list. The previous approach called ICNote.deleteNote: which removed the record
+    // from Core Data before CloudKit could read its CKRecord ID, so no tombstone was
+    // ever pushed and the note lingered on iCloud.com indefinitely.
+    //
+    // After saveContext pushes the CloudKit delete (3 s background wait), we call
+    // deleteFromLocalDatabase to remove the now-queued record from the local store.
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(
+            note, NSSelectorFromString(@"markForDeletion"));
+    } @catch (NSException *e) {
+        // Note already gone — nothing to do.
+    }
 
     if (saveContext()) {
+        // CloudKit delete operation is now queued. Remove the (now-flagged) record
+        // from the local persistent store so cider stops showing it.
+        @try {
+            ((void (*)(id, SEL))objc_msgSend)(
+                note, NSSelectorFromString(@"deleteFromLocalDatabase"));
+            NSError *localErr = nil;
+            ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(
+                g_moc, @selector(save:), &localErr);
+        } @catch (NSException *e) {
+            // already removed
+        }
         printf("Deleted: \"%s\"\n", [t UTF8String]);
     } else {
         fprintf(stderr, "Error: Failed to delete note\n");
