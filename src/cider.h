@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <notify.h>
 
-#define VERSION "4.2.0"
+#define VERSION "4.3.0"
 #define ATTACHMENT_MARKER ((unichar)0xFFFC)
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -164,6 +164,9 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
 int  cmdNotesTableAdd(NSUInteger idx, NSString *folder, NSArray *rows);
 void cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut);
 void cmdNotesShared(BOOL jsonOut);
+int  cmdNotesFormat(NSUInteger idx, NSString *folder,
+                    NSString *formatType, NSInteger headingLevel,
+                    NSString *searchText);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Reminders commands (reminders.m)

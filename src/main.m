@@ -53,6 +53,7 @@ void printNotesHelp(void) {
 "  tags          List all unique tags\n"
 "  share <N>     Show sharing status\n"
 "  shared        List all shared notes\n"
+"  format <N>    Apply rich text formatting (bold/italic/heading/etc.)\n"
 "  table <N>     Show/add table data\n"
 "  checklist <N> Show checklist items\n"
 "  check <N>     Check off a checklist item\n"
@@ -884,6 +885,71 @@ static int handleNotesShared(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     cmdNotesShared(jsonOut);
     return 0;
+}
+
+static int handleNotesFormat(int argc, char *argv[]) {
+    NSUInteger idx = 0;
+    if (argc >= 4) {
+        int v = atoi(argv[3]);
+        if (v > 0) idx = (NSUInteger)v;
+    }
+    NSString *folder = argValue(argc, argv, 3, "--folder", "-f");
+    if (!idx) idx = promptNoteIndex(@"format", folder);
+    if (!idx) return 1;
+
+    NSString *formatType = nil;
+    NSInteger headingLevel = 1;
+
+    if (argHasFlag(argc, argv, 3, "--bold", NULL))
+        formatType = @"bold";
+    else if (argHasFlag(argc, argv, 3, "--italic", NULL))
+        formatType = @"italic";
+    else if (argHasFlag(argc, argv, 3, "--bold-italic", NULL))
+        formatType = @"bold-italic";
+    else if (argHasFlag(argc, argv, 3, "--underline", NULL))
+        formatType = @"underline";
+    else if (argHasFlag(argc, argv, 3, "--strikethrough", NULL))
+        formatType = @"strikethrough";
+    else if (argHasFlag(argc, argv, 3, "--body", NULL))
+        formatType = @"body";
+    else if (argHasFlag(argc, argv, 3, "--mono", NULL))
+        formatType = @"mono";
+    else if (argHasFlag(argc, argv, 3, "--clear", NULL))
+        formatType = @"clear";
+    else {
+        NSString *hVal = argValue(argc, argv, 3, "--heading", NULL);
+        if (hVal) {
+            formatType = @"heading";
+            headingLevel = [hVal integerValue];
+            if (headingLevel < 1 || headingLevel > 2) {
+                fprintf(stderr, "Error: --heading level must be 1 or 2\n");
+                return 1;
+            }
+        }
+    }
+
+    if (!formatType) {
+        fprintf(stderr,
+            "Usage: cider notes format <N> "
+            "--bold|--italic|--bold-italic|--underline|--strikethrough"
+            "|--heading 1|2|--body|--mono|--clear \"search text\"\n");
+        return 1;
+    }
+
+    // Search text is the last non-flag argument
+    NSString *searchText = nil;
+    for (int i = argc - 1; i >= 4; i--) {
+        if (argv[i][0] != '-') {
+            searchText = [NSString stringWithUTF8String:argv[i]];
+            break;
+        }
+    }
+    if (!searchText) {
+        fprintf(stderr, "Error: Search text required\n");
+        return 1;
+    }
+
+    return cmdNotesFormat(idx, folder, formatType, headingLevel, searchText);
 }
 
 static int handleNotesTable(int argc, char *argv[]) {
@@ -1896,6 +1962,9 @@ static const CiderCommand g_commands[] = {
      "--folder -f --json", handleNotesShare},
     {"notes", "shared",      NULL,       "List shared notes",
      "--json", handleNotesShared},
+    {"notes", "format",      NULL,       "Apply rich text formatting",
+     "--folder -f --bold --italic --bold-italic --underline --strikethrough --heading --body --mono --clear",
+     handleNotesFormat},
     {"notes", "table",       NULL,       "Show/add table data",
      "--folder -f --json --csv --list --index --row --headers --add-row", handleNotesTable},
     {"notes", "checklist",   NULL,       "Show checklist items",

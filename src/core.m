@@ -3,7 +3,6 @@
  */
 
 #import "cider.h"
-#include <sqlite3.h>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global state
@@ -33,10 +32,13 @@ BOOL initNotesContext(void) {
         return NO;
     }
 
+    // Use the same context options as Notes.app (0x2b0231) so that ICCloudContext
+    // is initialized with CloudKit enabled (isReadyToSync=YES), allowing cider
+    // to push changes to CloudKit directly from its own process.
     ((void (*)(id, SEL, NSUInteger))objc_msgSend)(
         NoteContext,
         NSSelectorFromString(@"startSharedContextWithOptions:"),
-        0);
+        0x2b0231);
 
     g_ctx = ((id (*)(id, SEL))objc_msgSend)(
         NoteContext, NSSelectorFromString(@"sharedContext"));
@@ -349,86 +351,8 @@ NSString *editableToRawText(NSString *edited) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CloudKit sync health check + Notes.app lifecycle helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Returns YES if Notes.app has notes pending upload whose modification date is
-// older than the given number of seconds — meaning Notes had enough time to
-// upload them but didn't, which reliably signals a broken CloudKit sync engine.
-// Uses a separate read-only sqlite3 connection to avoid WAL interference.
-static BOOL notesSyncIsStuckForSeconds(NSInteger seconds) {
-    NSString *dbPath = [NSHomeDirectory() stringByAppendingPathComponent:
-        @"Library/Group Containers/group.com.apple.notes/NoteStore.sqlite"];
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2([dbPath UTF8String], &db,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
-        return NO;
-
-    // ZMODIFICATIONDATE is CoreData CFAbsoluteTime (seconds since 2001-01-01).
-    NSString *sql = [NSString stringWithFormat:
-        @"SELECT count(*) FROM ZICCLOUDSTATE cs "
-        @"JOIN ZICCLOUDSYNCINGOBJECT z ON z.ZCLOUDSTATE = cs.Z_PK "
-        @"WHERE cs.ZCURRENTLOCALVERSION > 0 "
-        @"AND cs.ZCURRENTLOCALVERSION > cs.ZLATESTVERSIONSYNCEDTOCLOUD "
-        @"AND z.ZMODIFICATIONDATE < (strftime('%%s','now') - 978307200 - %ld)",
-        (long)seconds];
-
-    sqlite3_stmt *stmt = NULL;
-    BOOL stuck = NO;
-    if (sqlite3_prepare_v2(db, [sql UTF8String], -1, &stmt, NULL) == SQLITE_OK) {
-        if (sqlite3_step(stmt) == SQLITE_ROW)
-            stuck = sqlite3_column_int(stmt, 0) > 0;
-        sqlite3_finalize(stmt);
-    }
-    sqlite3_close(db);
-    return stuck;
-}
-
-static BOOL isNotesRunning(void) {
-    NSTask *t = [[NSTask alloc] init];
-    t.launchPath = @"/usr/bin/pgrep";
-    t.arguments = @[@"-x", @"Notes"];
-    t.standardOutput = [NSPipe pipe];
-    t.standardError = [NSPipe pipe];
-    [t launch]; [t waitUntilExit];
-    return t.terminationStatus == 0;
-}
-
-static void killNotes(void) {
-    NSTask *t = [[NSTask alloc] init];
-    t.launchPath = @"/usr/bin/pkill";
-    t.arguments = @[@"-9", @"-x", @"Notes"];
-    t.standardOutput = [NSPipe pipe];
-    t.standardError = [NSPipe pipe];
-    [t launch]; [t waitUntilExit];
-    for (int i = 0; i < 30 && isNotesRunning(); i++)
-        [NSThread sleepForTimeInterval:0.1];
-}
-
-static void openNotes(void) {
-    NSTask *t = [[NSTask alloc] init];
-    t.launchPath = @"/usr/bin/open";
-    t.arguments = @[@"-a", @"Notes"];
-    t.standardOutput = [NSPipe pipe];
-    t.standardError = [NSPipe pipe];
-    [t launch];
-}
 
 BOOL saveContext(void) {
-    // Pre-write engine check: if Notes.app is running but has notes that have
-    // been pending upload for more than 10 seconds, its CloudKit sync engine is
-    // broken. Recover BEFORE writing so cider's write gets a clean engine.
-    // 10s is enough time for a healthy engine to have queued any prior changes;
-    // using modification date (set at edit time) means we catch stalls quickly
-    // without false-positives from in-flight uploads of brand-new edits.
-    if (isNotesRunning() && notesSyncIsStuckForSeconds(10)) {
-        fprintf(stderr, "Warning: Notes.app CloudKit sync engine is stalled — "
-                        "restarting before write to ensure sync.\n");
-        killNotes();
-        // Brief pause so Notes fully releases the WAL before we write.
-        [NSThread sleepForTimeInterval:0.3];
-    }
-
     // Use saveImmediately — preserves CloudKit dirty flags (needsToBePushedToCloud)
     // unlike save: which can clear them.
     BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(
@@ -455,10 +379,6 @@ BOOL saveContext(void) {
     if (coord)
         ((void (*)(id, SEL))objc_msgSend)(
             coord, NSSelectorFromString(@"postEditorExtensionDidSaveNotification"));
-
-    // If we killed Notes above, restart it now so it loads from disk and syncs.
-    if (!isNotesRunning())
-        openNotes();
 
     return YES;
 }
@@ -513,6 +433,20 @@ BOOL applyCRDTEdit(id note, NSString *oldText, NSString *newText) {
 
     ((void (*)(id, SEL))objc_msgSend)(
         note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+
+    // Bump ZCURRENTLOCALVERSION in the ICCloudState so that when saveImmediately
+    // writes to NSPersistentHistory, Notes.app's NSPersistentStoreRemoteChange-
+    // Notification handler merges this change and ICCloudContext sees
+    // currentLocalVersion > latestVersionSyncedToCloud → triggers CloudKit push
+    // without requiring a kill/restart of Notes.app.
+    id cloudState = [note valueForKey:@"cloudState"];
+    if (cloudState) {
+        NSNumber *currentVer = [cloudState valueForKey:@"currentLocalVersion"];
+        if (currentVer) {
+            [cloudState setValue:@([currentVer integerValue] + 1)
+                         forKey:@"currentLocalVersion"];
+        }
+    }
 
     return YES;
 }

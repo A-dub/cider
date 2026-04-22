@@ -3921,6 +3921,8 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
 
         ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
         ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistAdd");
 
         if (!saveContext()) return;
         printf("Added checklist item: \"%s\"\n", [addText UTF8String]);
@@ -4065,6 +4067,8 @@ int cmdNotesCheck(NSUInteger idx, NSUInteger itemNum, NSString *folder) {
 
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    ((void (*)(id, SEL, id))objc_msgSend)(
+        note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistCheck");
 
     if (!saveContext()) return 1;
     printf("Checked item %lu: \"%s\"\n", (unsigned long)itemNum,
@@ -4146,6 +4150,8 @@ int cmdNotesUncheck(NSUInteger idx, NSUInteger itemNum, NSString *folder) {
 
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    ((void (*)(id, SEL, id))objc_msgSend)(
+        note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistUncheck");
 
     if (!saveContext()) return 1;
     printf("Unchecked item %lu: \"%s\"\n", (unsigned long)itemNum,
@@ -4505,6 +4511,15 @@ int cmdNotesTableAdd(NSUInteger idx, NSString *folder, NSArray *rows) {
             NSSelectorFromString(@"saveNoteData"));
         ((void (*)(id, SEL))objc_msgSend)(note,
             NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+
+        // Mark the ATTACHMENT dirty so CloudKit pushes its updated CRDT data.
+        // The table content lives in the ICAttachment's own CloudKit record
+        // (separate from the note record). updateChangeCountWithReason: on the
+        // attachment bumps ZCURRENTLOCALVERSION via the framework's proper API
+        // (same pattern as folder-create fix), making needsToBePushedToCloud=YES
+        // for the attachment so processPendingCloudObjects actually uploads it.
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            att, NSSelectorFromString(@"updateChangeCountWithReason:"), @"tableEdit");
         ((void (*)(id, SEL, id))objc_msgSend)(
             note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"tableEdit");
         if (!saveContext()) return 1;
@@ -4783,4 +4798,190 @@ void cmdNotesShared(BOOL jsonOut) {
         i++;
     }
     printf("\nTotal: %lu shared note(s)\n", (unsigned long)sharedNotes.count);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Rich text formatting
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Apply character-level inline formatting (bold, italic, underline, strikethrough)
+// or paragraph-level heading styles to a note.
+//
+// Character attributes (applied to all occurrences of searchText):
+//   --bold             TTHints=1
+//   --italic           TTHints=2
+//   --bold-italic      TTHints=3
+//   --underline        TTUnderline=1
+//   --strikethrough    TTStrikethrough=1
+//
+// Paragraph attributes (applied to the whole line containing searchText):
+//   --heading 1        ICTTParagraphStyle style=1 (Heading)
+//   --heading 2        ICTTParagraphStyle style=2 (Subheading)
+//   --body             ICTTParagraphStyle style=3 (Body / normal)
+//   --mono             ICTTParagraphStyle style=4 (Monospaced)
+
+int cmdNotesFormat(NSUInteger idx, NSString *folder,
+                   NSString *formatType, NSInteger headingLevel,
+                   NSString *searchText) {
+    id note = noteAtIndex(idx, folder);
+    if (!note) {
+        fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
+        return 1;
+    }
+    if (!searchText || searchText.length == 0) {
+        fprintf(stderr, "Error: Search text required\n");
+        return 1;
+    }
+
+    id mergeStr = noteMergeableString(note);
+    if (!mergeStr) {
+        fprintf(stderr, "Error: Could not get mergeable string\n");
+        return 1;
+    }
+
+    NSAttributedString *attrStr = ((id (*)(id, SEL))objc_msgSend)(
+        mergeStr, NSSelectorFromString(@"attributedString"));
+    NSString *fullText = [attrStr string];
+    NSUInteger fullLen = [fullText length];
+
+    if (fullLen == 0) {
+        fprintf(stderr, "Error: Note is empty\n");
+        return 1;
+    }
+
+    BOOL isParagraphFormat = [formatType isEqualToString:@"heading"] ||
+                             [formatType isEqualToString:@"body"] ||
+                             [formatType isEqualToString:@"mono"];
+
+    ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"beginEditing"));
+
+    int matchCount = 0;
+
+    if (isParagraphFormat) {
+        // For paragraph styles: find every paragraph that contains searchText,
+        // then apply a new ICTTParagraphStyle to the full paragraph range.
+        NSInteger styleNum = 3; // default body
+        if ([formatType isEqualToString:@"heading"]) {
+            styleNum = (headingLevel == 2) ? 2 : 1; // 1=Heading, 2=Subheading
+        } else if ([formatType isEqualToString:@"mono"]) {
+            styleNum = 4;
+        }
+
+        NSUInteger pos = 0;
+        while (pos < fullLen) {
+            // Find paragraph range (up to next newline)
+            NSRange paraRange = [fullText paragraphRangeForRange:NSMakeRange(pos, 1)];
+
+            NSString *paraText = [fullText substringWithRange:paraRange];
+            if ([paraText rangeOfString:searchText options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                // Build new paragraph style
+                id newStyle = [[NSClassFromString(@"ICTTParagraphStyle") alloc] init];
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+                    newStyle, NSSelectorFromString(@"setStyle:"), styleNum);
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    newStyle, NSSelectorFromString(@"setUuid:"), [NSUUID UUID]);
+
+                // Preserve existing todo if it's a checklist item
+                NSRange effRange;
+                NSDictionary *existingAttrs = [attrStr attributesAtIndex:paraRange.location
+                                                           effectiveRange:&effRange];
+                id existingStyle = existingAttrs[@"TTStyle"];
+                if (existingStyle) {
+                    id todo = ((id (*)(id, SEL))objc_msgSend)(existingStyle, NSSelectorFromString(@"todo"));
+                    if (todo) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(
+                            newStyle, NSSelectorFromString(@"setTodo:"), todo);
+                    }
+                }
+
+                // Walk each character-attribute run within the paragraph and
+                // merge the new TTStyle while preserving all other attributes
+                // (TTHints, TTUnderline, ICTTFont etc.) on each run.
+                NSUInteger runPos = paraRange.location;
+                NSUInteger paraEnd = NSMaxRange(paraRange);
+                while (runPos < paraEnd) {
+                    NSRange runRange;
+                    NSDictionary *runAttrs = [attrStr attributesAtIndex:runPos
+                                                         effectiveRange:&runRange];
+                    // Clamp run to paragraph
+                    NSRange clampedRun = NSIntersectionRange(runRange, paraRange);
+                    if (clampedRun.length == 0) { runPos = NSMaxRange(runRange); continue; }
+
+                    NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:runAttrs];
+                    merged[@"TTStyle"] = newStyle;
+                    ((void (*)(id, SEL, id, NSRange))objc_msgSend)(
+                        mergeStr, NSSelectorFromString(@"setAttributes:range:"),
+                        merged, clampedRun);
+                    runPos = NSMaxRange(clampedRun);
+                }
+                matchCount++;
+            }
+
+            pos = NSMaxRange(paraRange);
+            if (pos <= paraRange.location) break; // safety
+        }
+    } else {
+        // Character-level formatting: find all occurrences of searchText,
+        // apply inline attribute while preserving other existing attrs.
+        NSRange searchRange = NSMakeRange(0, fullLen);
+        while (YES) {
+            NSRange found = [fullText rangeOfString:searchText
+                                           options:0
+                                             range:searchRange];
+            if (found.location == NSNotFound) break;
+
+            // Get existing attributes at this range and merge our new attr
+            NSRange effRange;
+            NSDictionary *existingAttrs = [attrStr attributesAtIndex:found.location
+                                                       effectiveRange:&effRange];
+            NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:existingAttrs];
+
+            if ([formatType isEqualToString:@"bold"]) {
+                merged[@"TTHints"] = @1;
+            } else if ([formatType isEqualToString:@"italic"]) {
+                merged[@"TTHints"] = @2;
+            } else if ([formatType isEqualToString:@"bold-italic"]) {
+                merged[@"TTHints"] = @3;
+            } else if ([formatType isEqualToString:@"underline"]) {
+                merged[@"TTUnderline"] = @1;
+            } else if ([formatType isEqualToString:@"strikethrough"]) {
+                merged[@"TTStrikethrough"] = @1;
+            } else if ([formatType isEqualToString:@"clear"]) {
+                [merged removeObjectForKey:@"TTHints"];
+                [merged removeObjectForKey:@"TTUnderline"];
+                [merged removeObjectForKey:@"TTStrikethrough"];
+                [merged removeObjectForKey:@"ICTTFont"];
+            }
+
+            ((void (*)(id, SEL, id, NSRange))objc_msgSend)(
+                mergeStr, NSSelectorFromString(@"setAttributes:range:"),
+                merged, found);
+
+            matchCount++;
+            NSUInteger next = NSMaxRange(found);
+            if (next >= fullLen) break;
+            searchRange = NSMakeRange(next, fullLen - next);
+        }
+    }
+
+    ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"endEditing"));
+    ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"generateIdsForLocalChanges"));
+
+    if (matchCount == 0) {
+        fprintf(stderr, "Warning: No occurrences of \"%s\" found in note\n",
+                [searchText UTF8String]);
+        return 1;
+    }
+
+    ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
+    ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    ((void (*)(id, SEL, id))objc_msgSend)(
+        note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"format");
+
+    if (!saveContext()) return 1;
+
+    printf("Applied %s to %d occurrence(s) of \"%s\" in note %lu\n",
+           [formatType UTF8String], matchCount,
+           [searchText UTF8String], (unsigned long)idx);
+    return 0;
 }
