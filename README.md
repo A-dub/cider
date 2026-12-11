@@ -1,6 +1,6 @@
 # ✏️ Cider
 
-> A native CLI for Apple apps. Notes, Reminders, iMessage, and Passwords — all from your terminal.
+> A native CLI for Apple apps. Notes, Reminders, and iMessage — all from your terminal.
 
 **Cider** is a fast, native command-line interface for Apple apps on macOS. It uses Apple's internal CRDT engine to edit Notes — meaning images, attachments, tables, checklists, and drawings stay exactly where you put them. All writes sync to iCloud automatically via the same notification path Notes.app uses.
 
@@ -414,18 +414,6 @@ cider msg contacts
 cider msg attachments +14155551234
 ```
 
-### Passwords
-
-```bash
-# List saved passwords (requires CSV export from Settings → Passwords)
-cider passwords list ~/passwords.csv
-cider passwords search "github" ~/passwords.csv
-cider passwords show 3 ~/passwords.csv
-
-# Sync to Vaultwarden
-cider passwords sync ~/passwords.csv
-```
-
 ## How Editing Works
 
 When you run `cider notes edit 3`:
@@ -523,7 +511,6 @@ All ObjC calls to private APIs use `objc_msgSend` directly to avoid link-time sy
 | Export | ✅ HTML+MD | ✅ HTML |
 | Sync (Notes ↔ Markdown) | ❌ | ✅ |
 | **iMessage** | ❌ | ✅ full read/write |
-| **Passwords** | ❌ | ✅ CSV + Vaultwarden |
 | JSON output | ❌ | ✅ `--json` everywhere |
 | Pipe-friendly | ❌ | ✅ stdin + stdout |
 | CloudKit sync | AppleScript | Darwin notification (same path as Notes.app) |

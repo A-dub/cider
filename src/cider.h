@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <notify.h>
 
-#define VERSION "4.3.0"
+#define VERSION "4.4.0"
 #define ATTACHMENT_MARKER ((unichar)0xFFFC)
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -73,6 +73,8 @@ NSString *rawTextToEditable(NSString *raw, NSArray *names);
 NSString *editableToRawText(NSString *edited);
 BOOL saveContext(void);
 BOOL applyCRDTEdit(id note, NSString *oldText, NSString *newText);
+void noteTouchModified(id note);
+void noteStampEdit(id mergeStr, NSRange range);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Note listing helpers (core.m)
@@ -100,27 +102,27 @@ NSDate *parseDateString(NSString *str);
 // ─────────────────────────────────────────────────────────────────────────────
 
 NSUInteger promptNoteIndex(NSString *verb, NSString *folder);
-void cmdNotesList(NSString *folder, BOOL jsonOutput,
+int  cmdNotesList(NSString *folder, BOOL jsonOutput,
                   NSString *afterStr, NSString *beforeStr, NSString *sortMode,
                   BOOL pinnedOnly, NSString *tagFilter);
 void cmdFoldersList(BOOL jsonOutput);
 int  cmdNotesView(NSUInteger idx, NSString *folder, BOOL jsonOutput);
 int  cmdNotesInspect(NSUInteger idx, NSString *folder, BOOL jsonOutput);
-void cmdNotesAdd(NSString *folderName);
-void cmdNotesEdit(NSUInteger idx);
+int  cmdNotesAdd(NSString *folderName);
+int  cmdNotesEdit(NSUInteger idx);
 int  cmdNotesReplace(NSUInteger idx, NSString *findStr, NSString *replaceStr,
                      BOOL useRegex, BOOL caseInsensitive);
 int  cmdNotesReplaceAll(NSString *findStr, NSString *replaceStr, NSString *folder,
                         BOOL useRegex, BOOL caseInsensitive, BOOL dryRun);
-void cmdNotesDelete(NSUInteger idx);
-void cmdNotesMove(NSUInteger idx, NSString *targetFolderName);
-void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
+int  cmdNotesDelete(NSUInteger idx);
+int  cmdNotesMove(NSUInteger idx, NSString *targetFolderName);
+int  cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
                     BOOL titleOnly, BOOL bodyOnly, NSString *folder,
                     NSString *afterStr, NSString *beforeStr, NSString *tagFilter);
 int  cmdNotesAppend(NSUInteger idx, NSString *text, NSString *folder, BOOL noNewline);
 int  cmdNotesPrepend(NSUInteger idx, NSString *text, NSString *folder, BOOL noNewline);
-void cmdNotesDebug(NSUInteger idx, NSString *folder);
-void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw, BOOL blame);
+int  cmdNotesDebug(NSUInteger idx, NSString *folder);
+int  cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw, BOOL blame);
 int  cmdNotesGetdate(NSUInteger idx, NSString *folder, BOOL jsonOutput);
 int  cmdNotesSetdate(NSUInteger idx, NSString *dateStr, NSString *folder, BOOL dryRun);
 void cmdSettings(BOOL jsonOutput);
@@ -142,27 +144,27 @@ int  cmdTemplatesShow(NSString *name);
 void cmdTemplatesAdd(void);
 int  cmdTemplatesDelete(NSString *name);
 int  cmdNotesAddFromTemplate(NSString *templateName, NSString *targetFolder);
-void cmdNotesExport(NSString *exportPath);
-void cmdNotesAttachments(NSUInteger idx, BOOL jsonOut);
-void cmdNotesAttach(NSUInteger idx, NSString *filePath);
-void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position);
+int  cmdNotesExport(NSString *exportPath);
+int  cmdNotesAttachments(NSUInteger idx, BOOL jsonOut);
+int  cmdNotesAttach(NSUInteger idx, NSString *filePath);
+int  cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position);
 NSArray *attachmentOrderFromCRDT(id note);
 NSString *attachmentNameByID(NSArray *atts, NSString *attID);
-void cmdNotesDetach(NSUInteger idx, NSUInteger attIdx);
-void cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut);
-void cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut);
-void cmdNotesBacklinksAll(BOOL jsonOut);
+int  cmdNotesDetach(NSUInteger idx, NSUInteger attIdx);
+int  cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut);
+int  cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut);
+int  cmdNotesBacklinksAll(BOOL jsonOut);
 int  cmdNotesLink(NSUInteger idx, NSString *targetTitle, NSString *folder);
 void cmdNotesWatch(NSString *folder, NSTimeInterval interval, BOOL jsonOutput);
-void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summary,
+int  cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summary,
                        NSString *addText);
 int  cmdNotesCheck(NSUInteger idx, NSUInteger itemNum, NSString *folder);
 int  cmdNotesUncheck(NSUInteger idx, NSUInteger itemNum, NSString *folder);
-void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
+int  cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
                    BOOL jsonOut, BOOL csvOut, BOOL listTables, BOOL headersOnly,
                    NSInteger rowNum);
 int  cmdNotesTableAdd(NSUInteger idx, NSString *folder, NSArray *rows);
-void cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut);
+int  cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut);
 void cmdNotesShared(BOOL jsonOut);
 int  cmdNotesFormat(NSUInteger idx, NSString *folder,
                     NSString *formatType, NSInteger headingLevel,
@@ -240,15 +242,5 @@ NSString *argValue(int argc, char *argv[], int startIdx,
                    const char *flag1, const char *flag2);
 BOOL argHasFlag(int argc, char *argv[], int startIdx,
                 const char *flag1, const char *flag2);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Passwords commands (passwords.m)
-// ─────────────────────────────────────────────────────────────────────────────
-
-void cmdPasswordsList(NSString *csvPath, BOOL jsonOutput);
-void cmdPasswordsShow(NSUInteger idx, NSString *csvPath, BOOL jsonOutput);
-void cmdPasswordsSearch(NSString *query, NSString *csvPath, BOOL jsonOutput);
-void cmdPasswordsSync(NSString *csvPath);
-void printPasswordsHelp(void);
 
 #endif /* CIDER_H */

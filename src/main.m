@@ -22,7 +22,6 @@ void printHelp(void) {
 "  cider rem [subcommand]      Reminders operations\n"
 "  cider msg [subcommand]      iMessage operations\n"
 "  cider sync [subcommand]     Notes <-> Markdown sync\n"
-"  cider passwords [sub]       Keychain passwords + Vaultwarden sync\n"
 "  cider --version             Show version\n"
 "\n"
 "Run 'cider <command> --help' for details on any command.\n"
@@ -470,6 +469,25 @@ void printNotesSubcommandHelp(const char *sub) {
 "  Dump all CRDT attributed string attributes for a note.\n"
 "  Useful for understanding internal formatting.\n"
         );
+    } else if (strcmp(sub, "format") == 0) {
+        printf(
+"cider notes format <N> <style> \"text\" [-f <folder>]\n"
+"\n"
+"  Apply formatting to every occurrence of the text in note N.\n"
+"  The note's text itself is not changed.\n"
+"\n"
+"STYLES:\n"
+"  --bold, --italic, --bold-italic, --underline, --strikethrough\n"
+"  --clear          Remove bold, italic, underline and strikethrough\n"
+"  --heading 1|2    Make the whole paragraph a heading (1) or subheading (2)\n"
+"  --mono           Make the whole paragraph monospaced\n"
+"  --body           Make the whole paragraph plain body text\n"
+"\n"
+"EXAMPLES:\n"
+"  cider notes format 5 --bold \"important\"\n"
+"  cider notes format 5 --heading 2 \"Agenda\"\n"
+"  cider notes format 5 --clear \"important\"\n"
+        );
     } else {
         fprintf(stderr, "No help available for '%s'. Run 'cider notes --help' for subcommand list.\n", sub);
     }
@@ -539,10 +557,14 @@ static int handleNotesList(int argc, char *argv[]) {
     NSString *afterStr = argValue(argc, argv, 3, "--after", NULL);
     NSString *beforeStr = argValue(argc, argv, 3, "--before", NULL);
     NSString *sortMode = argValue(argc, argv, 3, "--sort", NULL);
+    if (sortMode && ![@[@"created", @"modified", @"title"] containsObject:sortMode]) {
+        fprintf(stderr, "Error: Unknown sort mode '%s'. Use created, modified, or title.\n",
+                [sortMode UTF8String]);
+        return 1;
+    }
     BOOL pinnedOnly = argHasFlag(argc, argv, 3, "--pinned", NULL);
     NSString *tagFilter = argValue(argc, argv, 3, "--tag", NULL);
-    cmdNotesList(folder, jsonOut, afterStr, beforeStr, sortMode, pinnedOnly, tagFilter);
-    return 0;
+    return cmdNotesList(folder, jsonOut, afterStr, beforeStr, sortMode, pinnedOnly, tagFilter);
 }
 
 static int handleNotesShow(int argc, char *argv[]) {
@@ -551,10 +573,11 @@ static int handleNotesShow(int argc, char *argv[]) {
         int v = atoi(argv[3]);
         if (v > 0) idx = (NSUInteger)v;
     }
-    if (!idx) idx = promptNoteIndex(@"show", nil);
+    NSString *folder = argValue(argc, argv, 3, "--folder", "-f");
+    if (!idx) idx = promptNoteIndex(@"show", folder);
     if (!idx) return 1;
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
-    return cmdNotesView(idx, nil, jsonOut);
+    return cmdNotesView(idx, folder, jsonOut);
 }
 
 static int handleNotesInspect(int argc, char *argv[]) {
@@ -582,8 +605,7 @@ static int handleNotesAdd(int argc, char *argv[]) {
     if (tmpl) {
         return cmdNotesAddFromTemplate(tmpl, folder);
     }
-    cmdNotesAdd(folder);
-    return 0;
+    return cmdNotesAdd(folder);
 }
 
 static int handleNotesEdit(int argc, char *argv[]) {
@@ -594,8 +616,7 @@ static int handleNotesEdit(int argc, char *argv[]) {
     }
     if (!idx) idx = promptNoteIndex(@"edit", nil);
     if (!idx) return 1;
-    cmdNotesEdit(idx);
-    return 0;
+    return cmdNotesEdit(idx);
 }
 
 static int handleNotesDelete(int argc, char *argv[]) {
@@ -606,8 +627,7 @@ static int handleNotesDelete(int argc, char *argv[]) {
     }
     if (!idx) idx = promptNoteIndex(@"delete", nil);
     if (!idx) return 1;
-    cmdNotesDelete(idx);
-    return 0;
+    return cmdNotesDelete(idx);
 }
 
 static int handleNotesMove(int argc, char *argv[]) {
@@ -630,8 +650,7 @@ static int handleNotesMove(int argc, char *argv[]) {
         fprintf(stderr, "Usage: cider notes move <N> <folder>\n");
         return 1;
     }
-    cmdNotesMove(idx, targetFolder);
-    return 0;
+    return cmdNotesMove(idx, targetFolder);
 }
 
 static NSString *collectTextOrStdin(int argc, char *argv[], int startIdx) {
@@ -711,8 +730,7 @@ static int handleNotesDebug(int argc, char *argv[]) {
     NSString *folder = argValue(argc, argv, 3, "--folder", "-f");
     if (!idx) idx = promptNoteIndex(@"debug", folder);
     if (!idx) return 1;
-    cmdNotesDebug(idx, folder);
-    return 0;
+    return cmdNotesDebug(idx, folder);
 }
 
 static int handleNotesHistory(int argc, char *argv[]) {
@@ -727,8 +745,7 @@ static int handleNotesHistory(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     BOOL rawOut = argHasFlag(argc, argv, 3, "--raw", NULL);
     BOOL blameOut = argHasFlag(argc, argv, 3, "--blame", NULL);
-    cmdNotesHistory(idx, folder, jsonOut, rawOut, blameOut);
-    return 0;
+    return cmdNotesHistory(idx, folder, jsonOut, rawOut, blameOut);
 }
 
 static int handleNotesGetdate(int argc, char *argv[]) {
@@ -817,15 +834,14 @@ static int handleNotesLinks(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     if (!idx) idx = promptNoteIndex(@"show links for", folder);
     if (!idx) return 1;
-    cmdNotesLinks(idx, folder, jsonOut);
-    return 0;
+    return cmdNotesLinks(idx, folder, jsonOut);
 }
 
 static int handleNotesBacklinks(int argc, char *argv[]) {
     BOOL allLinks = argHasFlag(argc, argv, 3, "--all", NULL);
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     if (allLinks) {
-        cmdNotesBacklinksAll(jsonOut);
+        return cmdNotesBacklinksAll(jsonOut);
     } else {
         NSUInteger idx = 0;
         if (argc >= 4) {
@@ -835,7 +851,7 @@ static int handleNotesBacklinks(int argc, char *argv[]) {
         NSString *folder = argValue(argc, argv, 3, "--folder", "-f");
         if (!idx) idx = promptNoteIndex(@"show backlinks for", folder);
         if (!idx) return 1;
-        cmdNotesBacklinks(idx, folder, jsonOut);
+        return cmdNotesBacklinks(idx, folder, jsonOut);
     }
     return 0;
 }
@@ -877,8 +893,7 @@ static int handleNotesShare(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     if (!idx) idx = promptNoteIndex(@"show share status for", folder);
     if (!idx) return 1;
-    cmdNotesShare(idx, folder, jsonOut);
-    return 0;
+    return cmdNotesShare(idx, folder, jsonOut);
 }
 
 static int handleNotesShared(int argc, char *argv[]) {
@@ -936,13 +951,17 @@ static int handleNotesFormat(int argc, char *argv[]) {
         return 1;
     }
 
-    // Search text is the last non-flag argument
+    // Search text is the first argument that is neither a flag nor a flag's value
     NSString *searchText = nil;
-    for (int i = argc - 1; i >= 4; i--) {
-        if (argv[i][0] != '-') {
-            searchText = [NSString stringWithUTF8String:argv[i]];
-            break;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--folder") == 0 || strcmp(argv[i], "-f") == 0 ||
+            strcmp(argv[i], "--heading") == 0) {
+            i++;   // skip the value that belongs to this flag
+            continue;
         }
+        if (argv[i][0] == '-') continue;
+        searchText = [NSString stringWithUTF8String:argv[i]];
+        break;
     }
     if (!searchText) {
         fprintf(stderr, "Error: Search text required\n");
@@ -983,8 +1002,7 @@ static int handleNotesTable(int argc, char *argv[]) {
         return cmdNotesTableAdd(idx, folder, addRows);
     }
 
-    cmdNotesTable(idx, folder, tableIdx, jsonOut, csvOut, listTables, headersOnly, rowNum);
-    return 0;
+    return cmdNotesTable(idx, folder, tableIdx, jsonOut, csvOut, listTables, headersOnly, rowNum);
 }
 
 static int handleNotesChecklist(int argc, char *argv[]) {
@@ -999,8 +1017,7 @@ static int handleNotesChecklist(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     BOOL summary = argHasFlag(argc, argv, 3, "--summary", NULL);
     NSString *addText = argValue(argc, argv, 3, "--add", NULL);
-    cmdNotesChecklist(idx, folder, jsonOut, summary, addText);
-    return 0;
+    return cmdNotesChecklist(idx, folder, jsonOut, summary, addText);
 }
 
 static int handleNotesCheck(int argc, char *argv[]) {
@@ -1196,8 +1213,7 @@ static int handleNotesSearch(int argc, char *argv[]) {
         fprintf(stderr, "Error: --title and --body are mutually exclusive\n");
         return 1;
     }
-    cmdNotesSearch(query, jsonOut, useRegex, titleOnly, bodyOnly, folder, afterStr, beforeStr, tagFilter);
-    return 0;
+    return cmdNotesSearch(query, jsonOut, useRegex, titleOnly, bodyOnly, folder, afterStr, beforeStr, tagFilter);
 }
 
 static int handleNotesExport(int argc, char *argv[]) {
@@ -1206,8 +1222,7 @@ static int handleNotesExport(int argc, char *argv[]) {
         return 1;
     }
     NSString *path = [NSString stringWithUTF8String:argv[3]];
-    cmdNotesExport(path);
-    return 0;
+    return cmdNotesExport(path);
 }
 
 static int handleNotesAttachments(int argc, char *argv[]) {
@@ -1222,8 +1237,7 @@ static int handleNotesAttachments(int argc, char *argv[]) {
     for (int ai = 4; ai < argc; ai++) {
         if (strcmp(argv[ai], "--json") == 0) { json = YES; break; }
     }
-    cmdNotesAttachments(idx, json);
-    return 0;
+    return cmdNotesAttachments(idx, json);
 }
 
 static int handleNotesDetach(int argc, char *argv[]) {
@@ -1237,7 +1251,12 @@ static int handleNotesDetach(int argc, char *argv[]) {
 
     NSUInteger attIdx = 0;
     if (argc >= 5) {
-        attIdx = (NSUInteger)(atoi(argv[4]) - 1);
+        int a = atoi(argv[4]);
+        if (a < 1) {
+            fprintf(stderr, "Error: Attachment number must be 1 or greater\n");
+            return 1;
+        }
+        attIdx = (NSUInteger)(a - 1);
     } else {
         id note = noteAtIndex(idx, nil);
         if (note) {
@@ -1273,8 +1292,7 @@ static int handleNotesDetach(int argc, char *argv[]) {
             }
         }
     }
-    cmdNotesDetach(idx, attIdx);
-    return 0;
+    return cmdNotesDetach(idx, attIdx);
 }
 
 static int handleNotesAttach(int argc, char *argv[]) {
@@ -1299,11 +1317,9 @@ static int handleNotesAttach(int argc, char *argv[]) {
         }
     }
     if (atPos >= 0) {
-        cmdNotesAttachAt(idx, filePath, (NSUInteger)atPos);
-    } else {
-        cmdNotesAttach(idx, filePath);
+        return cmdNotesAttachAt(idx, filePath, (NSUInteger)atPos);
     }
-    return 0;
+    return cmdNotesAttach(idx, filePath);
 }
 
 // ── Legacy notes aliases ────────────────────────────────────────────────────
@@ -1320,8 +1336,7 @@ static int handleNotesLegacyF(int argc, char *argv[]) {
         return 1;
     }
     NSString *folder = [NSString stringWithUTF8String:argv[3]];
-    cmdNotesList(folder, NO, nil, nil, nil, NO, nil);
-    return 0;
+    return cmdNotesList(folder, NO, nil, nil, nil, NO, nil);
 }
 
 static int handleNotesLegacyV(int argc, char *argv[]) {
@@ -1341,8 +1356,7 @@ static int handleNotesLegacyA(int argc, char *argv[]) {
             folder = [NSString stringWithUTF8String:argv[i + 1]];
         }
     }
-    cmdNotesAdd(folder);
-    return 0;
+    return cmdNotesAdd(folder);
 }
 
 static int handleNotesLegacyE(int argc, char *argv[]) {
@@ -1351,8 +1365,7 @@ static int handleNotesLegacyE(int argc, char *argv[]) {
         return 1;
     }
     NSUInteger idx = (NSUInteger)atoi(argv[3]);
-    cmdNotesEdit(idx);
-    return 0;
+    return cmdNotesEdit(idx);
 }
 
 static int handleNotesLegacyD(int argc, char *argv[]) {
@@ -1361,8 +1374,7 @@ static int handleNotesLegacyD(int argc, char *argv[]) {
         return 1;
     }
     NSUInteger idx = (NSUInteger)atoi(argv[3]);
-    cmdNotesDelete(idx);
-    return 0;
+    return cmdNotesDelete(idx);
 }
 
 static int handleNotesLegacyM(int argc, char *argv[]) {
@@ -1372,8 +1384,7 @@ static int handleNotesLegacyM(int argc, char *argv[]) {
     }
     NSUInteger idx = (NSUInteger)atoi(argv[3]);
     NSString *folder = [NSString stringWithUTF8String:argv[5]];
-    cmdNotesMove(idx, folder);
-    return 0;
+    return cmdNotesMove(idx, folder);
 }
 
 static int handleNotesLegacyS(int argc, char *argv[]) {
@@ -1382,8 +1393,7 @@ static int handleNotesLegacyS(int argc, char *argv[]) {
         return 1;
     }
     NSString *query = [NSString stringWithUTF8String:argv[3]];
-    cmdNotesSearch(query, NO, NO, NO, NO, nil, nil, nil, nil);
-    return 0;
+    return cmdNotesSearch(query, NO, NO, NO, NO, nil, nil, nil, nil);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1921,7 +1931,7 @@ static const CiderCommand g_commands[] = {
     {"notes", "list",        NULL,       "List notes",
      "--folder -f --json --after --before --sort --pinned --tag", handleNotesList},
     {"notes", "show",        NULL,       "View note content",
-     "--json", handleNotesShow},
+     "--folder -f --json", handleNotesShow},
     {"notes", "inspect",     NULL,       "Full note details",
      "--folder -f --json", handleNotesInspect},
     {"notes", "folders",     NULL,       "List all folders",
@@ -2284,8 +2294,7 @@ int main(int argc, char *argv[]) {
             if (!initNotesContext()) return 1;
 
             if (argc == 2) {
-                cmdNotesList(nil, NO, nil, nil, nil, NO, nil);
-                return 0;
+                return cmdNotesList(nil, NO, nil, nil, nil, NO, nil);
             }
 
             NSString *sub = [NSString stringWithUTF8String:argv[2]];
@@ -2302,7 +2311,8 @@ int main(int argc, char *argv[]) {
                 [NSString stringWithFormat:@"%d", [sub intValue]]]) {
                 NSUInteger idx = (NSUInteger)[sub intValue];
                 BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
-                return cmdNotesView(idx, nil, jsonOut);
+                NSString *folder = argValue(argc, argv, 3, "--folder", "-f");
+                return cmdNotesView(idx, folder, jsonOut);
             }
 
             const CiderCommand *entry = findCommand("notes", [sub UTF8String]);
@@ -2316,6 +2326,22 @@ int main(int argc, char *argv[]) {
 
         // ── templates ────────────────────────────────────────────────────────
         if ([cmd isEqualToString:@"templates"]) {
+            if (argc >= 3 && (strcmp(argv[2], "--help") == 0 ||
+                               strcmp(argv[2], "-h") == 0)) {
+                printf(
+"cider templates v" VERSION " — note templates, kept in the \"Cider Templates\" folder\n"
+"\n"
+"USAGE:\n"
+"  cider templates                 List templates\n"
+"  cider templates list            List templates\n"
+"  cider templates show <name>     Show a template's content\n"
+"  cider templates add             Add a template (stdin, or $EDITOR)\n"
+"  cider templates delete <name>   Delete a template\n"
+"\n"
+"  Start a note from one with: cider notes add --template <name>\n"
+                );
+                return 0;
+            }
             if (!initNotesContext()) return 1;
 
             if (argc == 2) {
@@ -2333,6 +2359,22 @@ int main(int argc, char *argv[]) {
 
         // ── settings ─────────────────────────────────────────────────────────
         if ([cmd isEqualToString:@"settings"]) {
+            if (argc >= 3 && (strcmp(argv[2], "--help") == 0 ||
+                               strcmp(argv[2], "-h") == 0)) {
+                printf(
+"cider settings v" VERSION " — cider's own settings, kept in a \"Cider Settings\" note\n"
+"\n"
+"USAGE:\n"
+"  cider settings [--json]           Show all settings\n"
+"  cider settings get <key>          Print one setting\n"
+"  cider settings set <key> <value>  Set a setting\n"
+"  cider settings reset              Remove all settings\n"
+"\n"
+"KEYS:\n"
+"  watch_interval    Seconds between checks for 'cider notes watch' (default 2)\n"
+                );
+                return 0;
+            }
             if (!initNotesContext()) return 1;
 
             if (argc == 2) {
@@ -2434,61 +2476,6 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             return entry->handler(argc, argv);
-        }
-
-        if ([cmd isEqualToString:@"passwords"] || [cmd isEqualToString:@"pw"]) {
-            if (argc >= 3 && (strcmp(argv[2], "--help") == 0 ||
-                               strcmp(argv[2], "-h") == 0)) {
-                printPasswordsHelp();
-                return 0;
-            }
-
-            BOOL jsonOut = argHasFlag(argc, argv, 2, "--json", NULL);
-
-            if (argc == 2 || strcmp(argv[2], "list") == 0) {
-                // optional: cider passwords list [file.csv]
-                NSString *csvArg = nil;
-                int startIdx = strcmp(argv[2], "list") == 0 ? 3 : 2;
-                for (int i = startIdx; i < argc; i++) {
-                    if (argv[i][0] != '-') { csvArg = @(argv[i]); break; }
-                }
-                cmdPasswordsList(csvArg, jsonOut);
-                return 0;
-            }
-
-            if (strcmp(argv[2], "show") == 0) {
-                if (argc < 4) { fprintf(stderr, "Usage: cider passwords show <N> [file.csv]\n"); return 1; }
-                NSUInteger idx = (NSUInteger)atol(argv[3]);
-                NSString *csvArg = nil;
-                for (int i = 4; i < argc; i++) {
-                    if (argv[i][0] != '-') { csvArg = @(argv[i]); break; }
-                }
-                cmdPasswordsShow(idx, csvArg, jsonOut);
-                return 0;
-            }
-
-            if (strcmp(argv[2], "search") == 0) {
-                if (argc < 4) { fprintf(stderr, "Usage: cider passwords search <query> [file.csv]\n"); return 1; }
-                NSString *csvArg = nil;
-                for (int i = 4; i < argc; i++) {
-                    if (argv[i][0] != '-') { csvArg = @(argv[i]); break; }
-                }
-                cmdPasswordsSearch(@(argv[3]), csvArg, jsonOut);
-                return 0;
-            }
-
-            if (strcmp(argv[2], "sync") == 0) {
-                NSString *csvArg = nil;
-                for (int i = 3; i < argc; i++) {
-                    if (argv[i][0] != '-') { csvArg = @(argv[i]); break; }
-                }
-                cmdPasswordsSync(csvArg);
-                return 0;
-            }
-
-            fprintf(stderr, "Unknown passwords subcommand: %s\n", argv[2]);
-            printPasswordsHelp();
-            return 1;
         }
 
         fprintf(stderr, "Unknown command: %s\n"

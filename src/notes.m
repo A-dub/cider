@@ -43,7 +43,7 @@ NSUInteger promptNoteIndex(NSString *verb, NSString *folder) {
 // COMMANDS: notes
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdNotesList(NSString *folder, BOOL jsonOutput,
+int cmdNotesList(NSString *folder, BOOL jsonOutput,
                   NSString *afterStr, NSString *beforeStr, NSString *sortMode,
                   BOOL pinnedOnly, NSString *tagFilter) {
     NSArray *notes = filteredNotes(folder);
@@ -77,12 +77,12 @@ void cmdNotesList(NSString *folder, BOOL jsonOutput,
     if (afterStr && !afterDate) {
         fprintf(stderr, "Error: Invalid date '%s'. Use ISO 8601 (2024-01-15) or relative (today, yesterday, \"3 days ago\").\n",
                 [afterStr UTF8String]);
-        return;
+        return 1;
     }
     if (beforeStr && !beforeDate) {
         fprintf(stderr, "Error: Invalid date '%s'. Use ISO 8601 (2024-01-15) or relative (today, yesterday, \"3 days ago\").\n",
                 [beforeStr UTF8String]);
-        return;
+        return 1;
     }
 
     if (afterDate || beforeDate) {
@@ -139,7 +139,7 @@ void cmdNotesList(NSString *folder, BOOL jsonOutput,
                    (i + 1 < notes.count) ? "," : "");
         }
         printf("]\n");
-        return;
+        return 0;
     }
 
     printf("%6s %-42s %-22s %s\n",
@@ -155,7 +155,7 @@ void cmdNotesList(NSString *folder, BOOL jsonOutput,
         } else {
             printf("  (no notes)\n");
         }
-        return;
+        return 0;
     }
 
     for (id note in notes) {
@@ -171,6 +171,7 @@ void cmdNotesList(NSString *folder, BOOL jsonOutput,
                [atts UTF8String]);
     }
     printf("\nTotal: %lu note(s)\n", (unsigned long)notes.count);
+    return 0;
 }
 
 void cmdFoldersList(BOOL jsonOutput) {
@@ -737,7 +738,7 @@ int cmdNotesInspect(NSUInteger idx, NSString *folder, BOOL jsonOutput) {
     return 0;
 }
 
-void cmdNotesAdd(NSString *folderArg) {
+int cmdNotesAdd(NSString *folderArg) {
     NSString *content = nil;
 
     if (!isatty(STDIN_FILENO)) {
@@ -763,7 +764,7 @@ void cmdNotesAdd(NSString *folderArg) {
     if (!content || [[content stringByTrimmingCharactersInSet:
                       [NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
         printf("Aborted: empty note.\n");
-        return;
+        return 0;
     }
 
     id folder = folderArg
@@ -771,7 +772,7 @@ void cmdNotesAdd(NSString *folderArg) {
         : defaultFolder();
     if (!folder) {
         fprintf(stderr, "Error: Could not find or create folder\n");
-        return;
+        return 1;
     }
     id account = [folder valueForKey:@"account"];
 
@@ -796,12 +797,13 @@ void cmdNotesAdd(NSString *folderArg) {
     if (!mergeStr) {
         fprintf(stderr, "Error: Could not get mergeable string for new note\n");
         [g_moc rollback];
-        return;
+        return 1;
     }
     ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"beginEditing"));
     ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
         mergeStr, NSSelectorFromString(@"insertString:atIndex:"),
         content, (NSUInteger)0);
+    noteStampEdit(mergeStr, NSMakeRange(0, content.length));
     ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"endEditing"));
     ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"generateIdsForLocalChanges"));
 
@@ -815,14 +817,16 @@ void cmdNotesAdd(NSString *folderArg) {
         printf("Created note: \"%s\"\n", [t UTF8String]);
     } else {
         fprintf(stderr, "Error: Failed to save new note\n");
+        return 1;
     }
+    return 0;
 }
 
-void cmdNotesEdit(NSUInteger idx) {
+int cmdNotesEdit(NSUInteger idx) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *t = noteTitle(note);
@@ -839,7 +843,7 @@ void cmdNotesEdit(NSUInteger idx) {
         if (!piped || [[piped stringByTrimmingCharactersInSet:
                         [NSCharacterSet whitespaceAndNewlineCharacterSet]] length] == 0) {
             printf("Aborted: empty input.\n");
-            return;
+            return 0;
         }
         newRaw = editableToRawText(piped);
     } else {
@@ -863,7 +867,7 @@ void cmdNotesEdit(NSUInteger idx) {
         if (writeErr) {
             fprintf(stderr, "Error writing temp file: %s\n",
                     [[writeErr localizedDescription] UTF8String]);
-            return;
+            return 1;
         }
 
         NSString *editor = [[[NSProcessInfo processInfo] environment]
@@ -872,7 +876,7 @@ void cmdNotesEdit(NSUInteger idx) {
         if (ret != 0) {
             fprintf(stderr, "Editor returned error (%d)\n", ret);
             [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-            return;
+            return 1;
         }
 
         NSError *readErr = nil;
@@ -884,7 +888,7 @@ void cmdNotesEdit(NSUInteger idx) {
         if (!edited) {
             fprintf(stderr, "Error reading temp file: %s\n",
                     [[readErr localizedDescription] UTF8String]);
-            return;
+            return 1;
         }
 
         newRaw = editableToRawText(edited);
@@ -903,13 +907,15 @@ void cmdNotesEdit(NSUInteger idx) {
                 (unsigned long)origCount, (unsigned long)newCount);
     }
 
-    if (!applyCRDTEdit(note, rawText, newRaw)) return;
+    if (!applyCRDTEdit(note, rawText, newRaw)) return 1;
 
     if (saveContext()) {
         printf("✓ Note saved (CRDT, attachments preserved).\n");
     } else {
         fprintf(stderr, "Error: save failed\n");
+        return 1;
     }
+    return 0;
 }
 
 int cmdNotesReplace(NSUInteger idx, NSString *findStr, NSString *replaceStr,
@@ -1135,11 +1141,11 @@ int cmdNotesReplaceAll(NSString *findStr, NSString *replaceStr, NSString *folder
     return 0;
 }
 
-void cmdNotesDelete(NSUInteger idx) {
+int cmdNotesDelete(NSUInteger idx) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *t = noteTitle(note);
@@ -1149,7 +1155,7 @@ void cmdNotesDelete(NSUInteger idx) {
     char buf[8] = {0};
     if (fgets(buf, sizeof(buf), stdin) == NULL || (buf[0] != 'y' && buf[0] != 'Y')) {
         printf("Cancelled.\n");
-        return;
+        return 0;
     }
 
     // Mark the note for CloudKit deletion. markForDeletion sets ZMARKEDFORDELETION=YES
@@ -1185,21 +1191,23 @@ void cmdNotesDelete(NSUInteger idx) {
         printf("Deleted: \"%s\"\n", [t UTF8String]);
     } else {
         fprintf(stderr, "Error: Failed to delete note\n");
+        return 1;
     }
+    return 0;
 }
 
-void cmdNotesMove(NSUInteger idx, NSString *targetFolderName) {
+int cmdNotesMove(NSUInteger idx, NSString *targetFolderName) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     id folder = findOrCreateFolder(targetFolderName, YES);
     if (!folder) {
         fprintf(stderr, "Error: Could not find or create folder \"%s\"\n",
                 [targetFolderName UTF8String]);
-        return;
+        return 1;
     }
 
     NSString *t = noteTitle(note);
@@ -1210,7 +1218,7 @@ void cmdNotesMove(NSUInteger idx, NSString *targetFolderName) {
     if (oldFolder == folder) {
         printf("Note \"%s\" is already in \"%s\"\n", [t UTF8String],
                [targetFolderName UTF8String]);
-        return;
+        return 0;
     }
 
     // 1. Change the Core Data folder relationship
@@ -1241,7 +1249,9 @@ void cmdNotesMove(NSUInteger idx, NSString *targetFolderName) {
                [targetFolderName UTF8String]);
     } else {
         fprintf(stderr, "Error: Failed to move note\n");
+        return 1;
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1319,11 +1329,11 @@ int cmdNotesPrepend(NSUInteger idx, NSString *text, NSString *folder, BOOL noNew
 // COMMAND: debug (dump attributed string attributes)
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdNotesDebug(NSUInteger idx, NSString *folder) {
+int cmdNotesDebug(NSUInteger idx, NSString *folder) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *title = noteTitle(note);
@@ -1332,7 +1342,7 @@ void cmdNotesDebug(NSUInteger idx, NSString *folder) {
     id mergeStr = noteMergeableString(note);
     if (!mergeStr) {
         printf("  (no mergeableString)\n");
-        return;
+        return 0;
     }
 
     NSString *raw = noteRawText(note);
@@ -1347,11 +1357,11 @@ void cmdNotesDebug(NSUInteger idx, NSString *folder) {
     @catch (NSException *e) {
         printf("  (attributedString not available: %s)\n",
                [[e reason] UTF8String]);
-        return;
+        return 0;
     }
     if (!attrString || ![attrString isKindOfClass:[NSAttributedString class]]) {
         printf("  (attributedString returned nil or non-NSAttributedString)\n");
-        return;
+        return 0;
     }
 
     // Collect unique attribute keys across all ranges
@@ -1408,24 +1418,25 @@ void cmdNotesDebug(NSUInteger idx, NSString *folder) {
         }
         printf("\n");
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // COMMANDS: history (CRDT edit timeline)
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw, BOOL blame) {
+int cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw, BOOL blame) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *title = noteTitle(note);
     id ms = noteMergeableString(note);
     if (!ms) {
         fprintf(stderr, "Error: No CRDT data for note %lu\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     // Get edits array (ICTTTextEdit objects with timestamp, replicaID, range)
@@ -1440,7 +1451,7 @@ void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw
         } else {
             printf("No edit history for \"%s\"\n", [title UTF8String]);
         }
-        return;
+        return 0;
     }
 
     // Get the current text for previewing what each edit region contains
@@ -1682,7 +1693,7 @@ void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw
 
             charPos += lineLen + 1; // +1 for the \n
         }
-        return;
+        return 0;
     }
 
     // === JSON Output ===
@@ -1743,7 +1754,7 @@ void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw
             printf("]}");
         }
         printf("]}\n");
-        return;
+        return 0;
     }
 
     // === Text Output ===
@@ -1909,6 +1920,7 @@ void cmdNotesHistory(NSUInteger idx, NSString *folder, BOOL jsonOutput, BOOL raw
             printf("\n");
         }
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1993,7 +2005,7 @@ int cmdNotesSetdate(NSUInteger idx, NSString *dateStr, NSString *folder, BOOL dr
 // COMMANDS: search
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
+int cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
                     BOOL titleOnly, BOOL bodyOnly, NSString *folder,
                     NSString *afterStr, NSString *beforeStr, NSString *tagFilter) {
     NSArray *results = nil;
@@ -2003,11 +2015,11 @@ void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
     NSDate *beforeDate = beforeStr ? parseDateString(beforeStr) : nil;
     if (afterStr && !afterDate) {
         fprintf(stderr, "Error: Invalid date '%s'.\n", [afterStr UTF8String]);
-        return;
+        return 1;
     }
     if (beforeStr && !beforeDate) {
         fprintf(stderr, "Error: Invalid date '%s'.\n", [beforeStr UTF8String]);
-        return;
+        return 1;
     }
     BOOL hasDateFilter = (afterDate || beforeDate);
 
@@ -2035,7 +2047,7 @@ void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
             if (regexErr) {
                 fprintf(stderr, "Error: Invalid regex: %s\n",
                         [[regexErr localizedDescription] UTF8String]);
-                return;
+                return 1;
             }
         }
 
@@ -2093,7 +2105,7 @@ void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
         } else {
             printf("No notes found matching \"%s\"\n", [query UTF8String]);
         }
-        return;
+        return 0;
     }
 
     if (jsonOutput) {
@@ -2116,7 +2128,7 @@ void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
                    (i + 1 < results.count) ? "," : "");
         }
         printf("]\n");
-        return;
+        return 0;
     }
 
     printf("Found %lu note(s) matching \"%s\":\n\n",
@@ -2134,6 +2146,7 @@ void cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
                [padRight(t, 42) UTF8String],
                [padRight(f, 22) UTF8String]);
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2424,6 +2437,7 @@ int cmdNotesTag(NSUInteger idx, NSString *tag, NSString *folder) {
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
 
+    noteTouchModified(note);
     if (!saveContext()) return 1;
     printf("Added %s to note %lu\n", [displayTag UTF8String], (unsigned long)idx);
     return 0;
@@ -2908,11 +2922,11 @@ int cmdNotesAddFromTemplate(NSString *templateName, NSString *targetFolder) {
     return 1;
 }
 
-void cmdNotesExport(NSString *exportPath) {
+int cmdNotesExport(NSString *exportPath) {
     NSArray *notes = fetchAllNotes();
     if (!notes || notes.count == 0) {
         printf("No notes to export.\n");
-        return;
+        return 0;
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -2924,7 +2938,7 @@ void cmdNotesExport(NSString *exportPath) {
     if (mkErr) {
         fprintf(stderr, "Error creating export directory: %s\n",
                 [[mkErr localizedDescription] UTF8String]);
-        return;
+        return 1;
     }
 
     NSMutableString *index = [NSMutableString stringWithFormat:
@@ -2989,6 +3003,7 @@ void cmdNotesExport(NSString *exportPath) {
     printf("Exported %lu notes to: %s\n",
            (unsigned long)(i - 1), [exportPath UTF8String]);
     printf("Index:    %s\n", [indexPath UTF8String]);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3053,11 +3068,11 @@ NSString *attachmentNameByID(NSArray *atts, NSString *attID) {
 // Attachment commands
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdNotesAttachments(NSUInteger idx, BOOL jsonOut) {
+int cmdNotesAttachments(NSUInteger idx, BOOL jsonOut) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSArray *orderedIDs = attachmentOrderFromCRDT(note);
@@ -3105,7 +3120,7 @@ void cmdNotesAttachments(NSUInteger idx, BOOL jsonOut) {
         NSString *title = noteTitle(note);
         if (count == 0) {
             printf("No attachments in \"%s\"\n", [title UTF8String]);
-            return;
+            return 0;
         }
         printf("Attachments in \"%s\":\n", [title UTF8String]);
         for (NSUInteger i = 0; i < count; i++) {
@@ -3133,13 +3148,14 @@ void cmdNotesAttachments(NSUInteger idx, BOOL jsonOut) {
                    (unsigned long)pos);
         }
     }
+    return 0;
 }
 
-void cmdNotesAttach(NSUInteger idx, NSString *filePath) {
+int cmdNotesAttach(NSUInteger idx, NSString *filePath) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *absPath = [filePath hasPrefix:@"/"]
@@ -3149,25 +3165,25 @@ void cmdNotesAttach(NSUInteger idx, NSString *filePath) {
 
     if (![[NSFileManager defaultManager] fileExistsAtPath:absPath]) {
         fprintf(stderr, "Error: File not found: %s\n", [absPath UTF8String]);
-        return;
+        return 1;
     }
 
     id mergeStr = noteMergeableString(note);
     if (!mergeStr) {
         fprintf(stderr, "Error: Could not get mergeable string for note\n");
-        return;
+        return 1;
     }
     NSUInteger textLen = ((NSUInteger (*)(id, SEL))objc_msgSend)(
         mergeStr, NSSelectorFromString(@"length"));
 
-    cmdNotesAttachAt(idx, filePath, textLen);
+    return cmdNotesAttachAt(idx, filePath, textLen);
 }
 
-void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
+int cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *absPath = [filePath hasPrefix:@"/"]
@@ -3177,13 +3193,13 @@ void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
 
     if (![[NSFileManager defaultManager] fileExistsAtPath:absPath]) {
         fprintf(stderr, "Error: File not found: %s\n", [absPath UTF8String]);
-        return;
+        return 1;
     }
 
     id mergeStr = noteMergeableString(note);
     if (!mergeStr) {
         fprintf(stderr, "Error: Could not get mergeable string for note\n");
-        return;
+        return 1;
     }
 
     NSUInteger textLen = ((NSUInteger (*)(id, SEL))objc_msgSend)(
@@ -3191,7 +3207,7 @@ void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
     if (position > textLen) {
         fprintf(stderr, "Error: Position %lu out of range (note length: %lu)\n",
                 (unsigned long)position, (unsigned long)textLen);
-        return;
+        return 1;
     }
 
     NSURL *fileURL = [NSURL fileURLWithPath:absPath];
@@ -3199,7 +3215,7 @@ void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
         note, NSSelectorFromString(@"addAttachmentWithFileURL:"), fileURL);
     if (!attachment) {
         fprintf(stderr, "Error: addAttachmentWithFileURL: returned nil\n");
-        return;
+        return 1;
     }
 
     NSString *attID = ((id (*)(id, SEL))objc_msgSend)(
@@ -3224,21 +3240,23 @@ void cmdNotesAttachAt(NSUInteger idx, NSString *filePath, NSUInteger position) {
     ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"generateIdsForLocalChanges"));
 
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    noteTouchModified(note);
     if (!saveContext()) {
         fprintf(stderr, "Error: Failed to save attachment\n");
-        return;
+        return 1;
     }
 
     NSString *t = noteTitle(note);
     printf("✓ Attachment inserted at position %lu in \"%s\" (id: %s)\n",
            (unsigned long)position, [t UTF8String], [attID UTF8String]);
+    return 0;
 }
 
-void cmdNotesDetach(NSUInteger idx, NSUInteger attIdx) {
+int cmdNotesDetach(NSUInteger idx, NSUInteger attIdx) {
     id note = noteAtIndex(idx, nil);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *raw = noteRawText(note);
@@ -3251,13 +3269,13 @@ void cmdNotesDetach(NSUInteger idx, NSUInteger attIdx) {
 
     if (markerPositions.count == 0) {
         fprintf(stderr, "Error: Note has no inline attachments\n");
-        return;
+        return 1;
     }
 
     if (attIdx >= markerPositions.count) {
         fprintf(stderr, "Error: Attachment index %lu out of range (note has %lu inline attachment(s))\n",
                 (unsigned long)(attIdx + 1), (unsigned long)markerPositions.count);
-        return;
+        return 1;
     }
 
     NSUInteger charPos = [markerPositions[attIdx] unsignedIntegerValue];
@@ -3277,7 +3295,7 @@ void cmdNotesDetach(NSUInteger idx, NSUInteger attIdx) {
     id mergeStr = noteMergeableString(note);
     if (!mergeStr) {
         fprintf(stderr, "Error: Could not get mergeable string\n");
-        return;
+        return 1;
     }
 
     ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"beginEditing"));
@@ -3306,14 +3324,16 @@ void cmdNotesDetach(NSUInteger idx, NSUInteger attIdx) {
     }
 
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    noteTouchModified(note);
     if (!saveContext()) {
         fprintf(stderr, "Error: Failed to save detachment\n");
-        return;
+        return 1;
     }
 
     NSString *t = noteTitle(note);
     printf("✓ Removed attachment %lu (%s) from \"%s\"\n",
            (unsigned long)(attIdx + 1), [removedName UTF8String], [t UTF8String]);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3360,14 +3380,9 @@ static NSArray *outgoingLinks(id note) {
             id target = findNoteByIdentifier(targetUUID);
             if (target) {
                 info[@"targetTitle"] = noteTitle(target);
-                // Find index in global list
-                NSArray *all = filteredNotes(nil);
-                for (NSUInteger i = 0; i < all.count; i++) {
-                    if (all[i] == target) {
-                        info[@"targetIndex"] = @(i + 1);
-                        break;
-                    }
-                }
+                // The note id used by every other command (not a list position)
+                if ([filteredNotes(nil) containsObject:target])
+                    info[@"targetIndex"] = @(noteIntPK(target));
             } else {
                 info[@"targetTitle"] = @"(deleted or inaccessible)";
             }
@@ -3377,11 +3392,11 @@ static NSArray *outgoingLinks(id note) {
     return links;
 }
 
-void cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
+int cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found.\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSArray *links = outgoingLinks(note);
@@ -3402,13 +3417,13 @@ void cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
             printf("}");
         }
         printf("]\n");
-        return;
+        return 0;
     }
 
     NSString *title = noteTitle(note);
     if (links.count == 0) {
         printf("No outgoing links in \"%s\".\n", [title UTF8String]);
-        return;
+        return 0;
     }
 
     printf("Outgoing links from \"%s\":\n\n", [title UTF8String]);
@@ -3431,19 +3446,20 @@ void cmdNotesLinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
         }
     }
     printf("\nTotal: %lu link(s)\n", (unsigned long)links.count);
+    return 0;
 }
 
-void cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
+int cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found.\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *myIdentifier = noteIdentifier(note);
     if (!myIdentifier) {
         fprintf(stderr, "Error: Could not get identifier for note %lu.\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *title = noteTitle(note);
@@ -3467,15 +3483,9 @@ void cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
             NSString *targetUUID = uuidFromTokenContentIdentifier(tci);
             if (targetUUID && [targetUUID caseInsensitiveCompare:myIdentifier] == NSOrderedSame) {
                 NSString *otherTitle = noteTitle(other);
-                // Find index
-                NSArray *listed = filteredNotes(nil);
-                NSNumber *otherIdx = nil;
-                for (NSUInteger i = 0; i < listed.count; i++) {
-                    if (listed[i] == other) {
-                        otherIdx = @(i + 1);
-                        break;
-                    }
-                }
+                // The note id used by every other command (not a list position)
+                NSNumber *otherIdx = [filteredNotes(nil) containsObject:other]
+                    ? @(noteIntPK(other)) : nil;
                 [backlinks addObject:@{
                     @"title": otherTitle,
                     @"index": otherIdx ?: [NSNull null],
@@ -3498,12 +3508,12 @@ void cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
             printf("}");
         }
         printf("]\n");
-        return;
+        return 0;
     }
 
     if (backlinks.count == 0) {
         printf("No notes link to \"%s\".\n", [title UTF8String]);
-        return;
+        return 0;
     }
 
     printf("Notes linking to \"%s\":\n\n", [title UTF8String]);
@@ -3520,9 +3530,10 @@ void cmdNotesBacklinks(NSUInteger idx, NSString *folder, BOOL jsonOut) {
         }
     }
     printf("\nTotal: %lu note(s) link here\n", (unsigned long)backlinks.count);
+    return 0;
 }
 
-void cmdNotesBacklinksAll(BOOL jsonOut) {
+int cmdNotesBacklinksAll(BOOL jsonOut) {
     NSArray *all = fetchAllNotes();
     // Build a map: noteIdentifier → {title, outgoing links}
     NSMutableDictionary *linkMap = [NSMutableDictionary dictionary];
@@ -3583,12 +3594,12 @@ void cmdNotesBacklinksAll(BOOL jsonOut) {
             printf("]}");
         }
         printf("}\n");
-        return;
+        return 0;
     }
 
     if (linkMap.count == 0) {
         printf("No note-to-note links found.\n");
-        return;
+        return 0;
     }
 
     printf("Note link graph (%lu notes with links):\n\n",
@@ -3604,6 +3615,7 @@ void cmdNotesBacklinksAll(BOOL jsonOut) {
                    [l[@"displayText"] UTF8String]);
         }
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3702,6 +3714,7 @@ int cmdNotesLink(NSUInteger idx, NSString *targetTitle, NSString *folder) {
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"saveNoteData"));
     ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
 
+    noteTouchModified(note);
     if (!saveContext()) return 1;
     printf("Linked note %lu → \"%s\"\n", (unsigned long)idx, [displayText UTF8String]);
     return 0;
@@ -3715,10 +3728,12 @@ void cmdNotesWatch(NSString *folder, NSTimeInterval interval, BOOL jsonOutput) {
     // Handle SIGINT gracefully
     signal(SIGINT, SIG_DFL);
 
-    printf("Watching for note changes");
-    if (folder) printf(" in \"%s\"", [folder UTF8String]);
-    printf(" (interval: %.0fs, Ctrl-C to stop)\n\n", interval);
-    fflush(stdout);
+    // In --json mode stdout carries only JSON events; the banner goes to stderr.
+    FILE *banner = jsonOutput ? stderr : stdout;
+    fprintf(banner, "Watching for note changes");
+    if (folder) fprintf(banner, " in \"%s\"", [folder UTF8String]);
+    fprintf(banner, " (interval: %.0fs, Ctrl-C to stop)\n\n", interval);
+    fflush(banner);
 
     // Build initial snapshot: {noteURI → {title, modDate}}
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
@@ -3869,12 +3884,12 @@ static NSArray *collectChecklistItems(id note) {
     return items;
 }
 
-void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summary,
+int cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summary,
                        NSString *addText) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     // Handle --add: append a native checklist item with paragraph style 103
@@ -3882,7 +3897,7 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
         id mergeStr = noteMergeableString(note);
         if (!mergeStr) {
             fprintf(stderr, "Error: Could not get mergeable string\n");
-            return;
+            return 1;
         }
 
         // Create ICTTTodo with NSUUID
@@ -3910,9 +3925,27 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
         NSAttributedString *attrStr = ((id (*)(id, SEL))objc_msgSend)(
             mergeStr, NSSelectorFromString(@"attributedString"));
         NSUInteger insertPos = [(NSAttributedString *)attrStr length];
+        NSString *existingText = [(NSAttributedString *)attrStr string];
+        BOOL needsLineBreak = insertPos > 0 &&
+            [existingText characterAtIndex:insertPos - 1] != '\n';
 
         // Insert via mergeableString
         ((void (*)(id, SEL))objc_msgSend)(mergeStr, NSSelectorFromString(@"beginEditing"));
+        if (needsLineBreak) {
+            // Without this the item is glued onto the last line of the note
+            // and never becomes a checklist paragraph of its own.
+            // Same attributes as the last character, minus any attachment: a
+            // line break after a trailing attachment must not become part of it.
+            NSMutableDictionary *brAttrs = [[(NSAttributedString *)attrStr
+                attributesAtIndex:insertPos - 1 effectiveRange:NULL] mutableCopy];
+            [brAttrs removeObjectForKey:@"NSAttachment"];
+            NSAttributedString *lineBreak = [[NSAttributedString alloc]
+                initWithString:@"\n" attributes:brAttrs];
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+                mergeStr, NSSelectorFromString(@"insertAttributedString:atIndex:"),
+                lineBreak, insertPos);
+            insertPos += 1;
+        }
         ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
             mergeStr, NSSelectorFromString(@"insertAttributedString:atIndex:"),
             styledStr, insertPos);
@@ -3924,9 +3957,10 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
         ((void (*)(id, SEL, id))objc_msgSend)(
             note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistAdd");
 
-        if (!saveContext()) return;
+        noteTouchModified(note);
+        if (!saveContext()) return 1;
         printf("Added checklist item: \"%s\"\n", [addText UTF8String]);
-        return;
+        return 0;
     }
 
     NSArray *items = collectChecklistItems(note);
@@ -3946,7 +3980,7 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
         } else {
             printf("No checklist items in \"%s\".\n", [title UTF8String]);
         }
-        return;
+        return 0;
     }
 
     int checked = 0, total = (int)items.count;
@@ -3961,7 +3995,7 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
         } else {
             printf("%d/%d items complete\n", checked, total);
         }
-        return;
+        return 0;
     }
 
     if (jsonOut) {
@@ -3975,7 +4009,7 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
                    [item[@"done"] boolValue] ? "true" : "false");
         }
         printf("],\"checked\":%d,\"total\":%d}\n", checked, total);
-        return;
+        return 0;
     }
 
     printf("Checklist items in \"%s\":\n\n", [title UTF8String]);
@@ -3987,6 +4021,7 @@ void cmdNotesChecklist(NSUInteger idx, NSString *folder, BOOL jsonOut, BOOL summ
                [item[@"text"] UTF8String]);
     }
     printf("\nSummary: %d/%d complete\n", checked, total);
+    return 0;
 }
 
 int cmdNotesCheck(NSUInteger idx, NSUInteger itemNum, NSString *folder) {
@@ -4070,6 +4105,7 @@ int cmdNotesCheck(NSUInteger idx, NSUInteger itemNum, NSString *folder) {
     ((void (*)(id, SEL, id))objc_msgSend)(
         note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistCheck");
 
+    noteTouchModified(note);
     if (!saveContext()) return 1;
     printf("Checked item %lu: \"%s\"\n", (unsigned long)itemNum,
            [target[@"text"] UTF8String]);
@@ -4153,6 +4189,7 @@ int cmdNotesUncheck(NSUInteger idx, NSUInteger itemNum, NSString *folder) {
     ((void (*)(id, SEL, id))objc_msgSend)(
         note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"checklistUncheck");
 
+    noteTouchModified(note);
     if (!saveContext()) return 1;
     printf("Unchecked item %lu: \"%s\"\n", (unsigned long)itemNum,
            [target[@"text"] UTF8String]);
@@ -4172,13 +4209,13 @@ static NSArray *tableAttachmentsForNote(id note) {
     return results ?: @[];
 }
 
-void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
+int cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
                    BOOL jsonOut, BOOL csvOut, BOOL listTables, BOOL headersOnly,
                    NSInteger rowNum) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSArray *tableAtts = tableAttachmentsForNote(note);
@@ -4190,7 +4227,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
         } else {
             printf("No tables in \"%s\".\n", [title UTF8String]);
         }
-        return;
+        return 0;
     }
 
     // --list: show all tables with row/col counts
@@ -4221,26 +4258,26 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
             }
             printf("\nTotal: %lu table(s)\n", (unsigned long)tableAtts.count);
         }
-        return;
+        return 0;
     }
 
     // Select table by index
     if (tableIdx >= tableAtts.count) {
         fprintf(stderr, "Error: Table index %lu out of range (note has %lu table(s))\n",
                 (unsigned long)tableIdx, (unsigned long)tableAtts.count);
-        return;
+        return 1;
     }
 
     id att = tableAtts[tableIdx];
     id tableModel = ((id (*)(id, SEL))objc_msgSend)(att, NSSelectorFromString(@"tableModel"));
     if (!tableModel) {
         fprintf(stderr, "Error: Could not get table model\n");
-        return;
+        return 1;
     }
     id table = ((id (*)(id, SEL))objc_msgSend)(tableModel, NSSelectorFromString(@"table"));
     if (!table) {
         fprintf(stderr, "Error: Could not get table data\n");
-        return;
+        return 1;
     }
 
     NSUInteger rowCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(table, NSSelectorFromString(@"rowCount"));
@@ -4248,7 +4285,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
 
     if (rowCount == 0 || colCount == 0) {
         printf("Table is empty.\n");
-        return;
+        return 0;
     }
 
     // Collect all rows
@@ -4270,7 +4307,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
 
     if (allRows.count == 0) {
         printf("Table has no readable data.\n");
-        return;
+        return 0;
     }
 
     // --headers: just first row
@@ -4302,7 +4339,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
             }
             printf("\n");
         }
-        return;
+        return 0;
     }
 
     // --row N: specific row
@@ -4310,7 +4347,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
         if ((NSUInteger)rowNum >= allRows.count) {
             fprintf(stderr, "Error: Row %ld out of range (table has %lu rows)\n",
                     (long)rowNum, (unsigned long)allRows.count);
-            return;
+            return 1;
         }
         NSArray *row = allRows[(NSUInteger)rowNum];
         if (jsonOut) {
@@ -4352,7 +4389,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
             }
             printf("\n");
         }
-        return;
+        return 0;
     }
 
     // Full table output
@@ -4373,7 +4410,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
             printf("}");
         }
         printf("]\n");
-        return;
+        return 0;
     }
 
     if (csvOut) {
@@ -4393,7 +4430,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
             }
             printf("\n");
         }
-        return;
+        return 0;
     }
 
     // Default: aligned columns with | separators
@@ -4438,6 +4475,7 @@ void cmdNotesTable(NSUInteger idx, NSString *folder, NSUInteger tableIdx,
         }
         printf(" |\n");
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4522,6 +4560,7 @@ int cmdNotesTableAdd(NSUInteger idx, NSString *folder, NSArray *rows) {
             att, NSSelectorFromString(@"updateChangeCountWithReason:"), @"tableEdit");
         ((void (*)(id, SEL, id))objc_msgSend)(
             note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"tableEdit");
+        noteTouchModified(note);
         if (!saveContext()) return 1;
 
         printf("Added %lu row(s) to existing table in note %lu\n",
@@ -4652,6 +4691,7 @@ int cmdNotesTableAdd(NSUInteger idx, NSString *folder, NSArray *rows) {
         NSSelectorFromString(@"saveNoteData"));
     ((void (*)(id, SEL))objc_msgSend)(note,
         NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
+    noteTouchModified(note);
     if (!saveContext()) return 1;
 
     printf("Created %lux%lu table in note %lu\n",
@@ -4681,11 +4721,11 @@ static NSUInteger noteParticipantCount(id note) {
     return 0;
 }
 
-void cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut) {
+int cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut) {
     id note = noteAtIndex(idx, folder);
     if (!note) {
         fprintf(stderr, "Error: Note %lu not found\n", (unsigned long)idx);
-        return;
+        return 1;
     }
 
     NSString *title = noteTitle(note);
@@ -4718,7 +4758,7 @@ void cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut) {
             printf("]");
         }
         printf("}\n");
-        return;
+        return 0;
     }
 
     printf("Share status for \"%s\":\n\n", [title UTF8String]);
@@ -4746,6 +4786,7 @@ void cmdNotesShare(NSUInteger idx, NSString *folder, BOOL jsonOut) {
         printf("\n  Note is not currently shared.\n");
         printf("  To share, use the Share button in Apple Notes.\n");
     }
+    return 0;
 }
 
 void cmdNotesShared(BOOL jsonOut) {
@@ -4978,6 +5019,7 @@ int cmdNotesFormat(NSUInteger idx, NSString *folder,
     ((void (*)(id, SEL, id))objc_msgSend)(
         note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"format");
 
+    noteTouchModified(note);
     if (!saveContext()) return 1;
 
     printf("Applied %s to %d occurrence(s) of \"%s\" in note %lu\n",

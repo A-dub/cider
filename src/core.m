@@ -383,6 +383,91 @@ BOOL saveContext(void) {
     return YES;
 }
 
+// Record when the text in `range` was written, the way Notes.app does when
+// you type. Without this, `cider notes history` cannot see cider's own edits.
+// Call between beginEditing and endEditing.
+void noteStampEdit(id mergeStr, NSRange range) {
+    if (range.length == 0) return;
+    SEL sel = NSSelectorFromString(@"setTimestamp:range:");
+    if (![mergeStr respondsToSelector:sel]) return;
+    @try {
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(mergeStr, sel, [NSDate date], range);
+    } @catch (NSException *e) {}
+}
+
+// Text inserted next to an attachment inherits the marker's attributes,
+// including the attachment itself. Only the U+FFFC character may carry an
+// attachment, so give the new text the same attributes minus that one.
+// `before` is the attributed string as it was before the replacement.
+static void stripInheritedAttachment(id mergeStr, NSAttributedString *before,
+                                     NSRange replaced, NSUInteger insertedLen) {
+    if (insertedLen == 0 || ![before isKindOfClass:[NSAttributedString class]]) return;
+    // Foundation's rule: new text takes the attributes of the first replaced
+    // character, or of the character before an empty range (after, at index 0).
+    NSUInteger src = replaced.location;
+    if (replaced.length == 0 && replaced.location > 0) src = replaced.location - 1;
+    if (src >= before.length) return;
+    NSDictionary *attrs = [before attributesAtIndex:src effectiveRange:NULL];
+    if (!attrs[@"NSAttachment"]) return;
+    NSMutableDictionary *clean = [attrs mutableCopy];
+    [clean removeObjectForKey:@"NSAttachment"];
+    @try {
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(
+            mergeStr, NSSelectorFromString(@"setAttributes:range:"),
+            clean, NSMakeRange(replaced.location, insertedLen));
+    } @catch (NSException *e) {}
+}
+
+// Replace oldSeg (which starts at `offset` in the note) with newSeg using the
+// smallest single replacement: the common prefix and suffix are left alone.
+static void applySegmentEdit(id mergeStr, NSAttributedString *before,
+                             NSString *oldSeg, NSString *newSeg,
+                             NSUInteger offset) {
+    if ([oldSeg isEqualToString:newSeg]) return;
+
+    NSUInteger oldLen = [oldSeg length];
+    NSUInteger newLen = [newSeg length];
+
+    NSUInteger prefix = 0;
+    while (prefix < oldLen && prefix < newLen &&
+           [oldSeg characterAtIndex:prefix] ==
+               [newSeg characterAtIndex:prefix]) {
+        prefix++;
+    }
+    // Don't start the replacement in the middle of a surrogate pair
+    if (prefix > 0 && CFStringIsSurrogateHighCharacter([oldSeg characterAtIndex:prefix - 1]))
+        prefix--;
+
+    NSUInteger suffix = 0;
+    while (suffix < (oldLen - prefix) && suffix < (newLen - prefix) &&
+           [oldSeg characterAtIndex:oldLen - 1 - suffix] ==
+               [newSeg characterAtIndex:newLen - 1 - suffix]) {
+        suffix++;
+    }
+    // ...or end it in the middle of one
+    if (suffix > 0 && CFStringIsSurrogateLowCharacter([oldSeg characterAtIndex:oldLen - suffix]))
+        suffix--;
+
+    NSRange replaceRange = NSMakeRange(offset + prefix, oldLen - prefix - suffix);
+    NSString *replaceWith = [newSeg substringWithRange:
+                             NSMakeRange(prefix, newLen - prefix - suffix)];
+
+    ((void (*)(id, SEL, NSRange, id))objc_msgSend)(
+        mergeStr,
+        NSSelectorFromString(@"replaceCharactersInRange:withString:"),
+        replaceRange,
+        replaceWith);
+    stripInheritedAttachment(mergeStr, before, replaceRange, replaceWith.length);
+    noteStampEdit(mergeStr, NSMakeRange(replaceRange.location, replaceWith.length));
+}
+
+// Mark a note as edited now, the way Notes.app does on any content change.
+void noteTouchModified(id note) {
+    @try {
+        [note setValue:[NSDate date] forKey:@"modificationDate"];
+    } @catch (NSException *e) {}
+}
+
 BOOL applyCRDTEdit(id note, NSString *oldText, NSString *newText) {
     if ([oldText isEqualToString:newText]) {
         printf("No changes detected.\n");
@@ -395,35 +480,42 @@ BOOL applyCRDTEdit(id note, NSString *oldText, NSString *newText) {
         return NO;
     }
 
-    NSUInteger oldLen = [oldText length];
-    NSUInteger newLen = [newText length];
+    unichar markerChar = ATTACHMENT_MARKER;
+    NSString *marker = [NSString stringWithCharacters:&markerChar length:1];
+    NSArray *oldSegs = [oldText componentsSeparatedByString:marker];
+    NSArray *newSegs = [newText componentsSeparatedByString:marker];
 
-    NSUInteger prefix = 0;
-    while (prefix < oldLen && prefix < newLen &&
-           [oldText characterAtIndex:prefix] ==
-               [newText characterAtIndex:prefix]) {
-        prefix++;
-    }
-
-    NSUInteger suffix = 0;
-    while (suffix < (oldLen - prefix) && suffix < (newLen - prefix) &&
-           [oldText characterAtIndex:oldLen - 1 - suffix] ==
-               [newText characterAtIndex:newLen - 1 - suffix]) {
-        suffix++;
-    }
-
-    NSRange replaceRange = NSMakeRange(prefix, oldLen - prefix - suffix);
-    NSString *replaceWith = [newText substringWithRange:
-                             NSMakeRange(prefix, newLen - prefix - suffix)];
+    // Attributes as they are now, in the old text's coordinates
+    NSAttributedString *before = nil;
+    @try {
+        id a = ((id (*)(id, SEL))objc_msgSend)(
+            mergeStr, NSSelectorFromString(@"attributedString"));
+        if ([a isKindOfClass:[NSAttributedString class]]) before = [a copy];
+    } @catch (NSException *e) {}
 
     ((void (*)(id, SEL))objc_msgSend)(
         mergeStr, NSSelectorFromString(@"beginEditing"));
 
-    ((void (*)(id, SEL, NSRange, id))objc_msgSend)(
-        mergeStr,
-        NSSelectorFromString(@"replaceCharactersInRange:withString:"),
-        replaceRange,
-        replaceWith);
+    if (oldSegs.count == newSegs.count) {
+        // Same attachments, same order: edit only the text between the markers.
+        // A marker must never be inside a replaced range — replacing it, even
+        // with another U+FFFC, drops its attachment attribute and orphans the
+        // attachment. Work back to front so earlier offsets stay valid.
+        NSMutableArray *offsets = [NSMutableArray arrayWithCapacity:oldSegs.count];
+        NSUInteger off = 0;
+        for (NSString *seg in oldSegs) {
+            [offsets addObject:@(off)];
+            off += seg.length + 1;
+        }
+        for (NSInteger i = (NSInteger)oldSegs.count - 1; i >= 0; i--) {
+            applySegmentEdit(mergeStr, before, oldSegs[(NSUInteger)i], newSegs[(NSUInteger)i],
+                             [offsets[(NSUInteger)i] unsignedIntegerValue]);
+        }
+    } else {
+        // Markers were added or removed by the caller: one replacement over
+        // the changed region (callers warn or refuse before getting here).
+        applySegmentEdit(mergeStr, before, oldText, newText, 0);
+    }
 
     ((void (*)(id, SEL))objc_msgSend)(
         mergeStr, NSSelectorFromString(@"endEditing"));
@@ -434,19 +526,7 @@ BOOL applyCRDTEdit(id note, NSString *oldText, NSString *newText) {
     ((void (*)(id, SEL))objc_msgSend)(
         note, NSSelectorFromString(@"updateDerivedAttributesIfNeeded"));
 
-    // Bump ZCURRENTLOCALVERSION in the ICCloudState so that when saveImmediately
-    // writes to NSPersistentHistory, Notes.app's NSPersistentStoreRemoteChange-
-    // Notification handler merges this change and ICCloudContext sees
-    // currentLocalVersion > latestVersionSyncedToCloud → triggers CloudKit push
-    // without requiring a kill/restart of Notes.app.
-    id cloudState = [note valueForKey:@"cloudState"];
-    if (cloudState) {
-        NSNumber *currentVer = [cloudState valueForKey:@"currentLocalVersion"];
-        if (currentVer) {
-            [cloudState setValue:@([currentVer integerValue] + 1)
-                         forKey:@"currentLocalVersion"];
-        }
-    }
+    noteTouchModified(note);
 
     return YES;
 }
@@ -494,12 +574,30 @@ id noteAtIndex(NSUInteger idx, NSString *folder) {
 
 NSString *jsonEscapeString(NSString *s) {
     if (!s) return @"";
-    NSMutableString *r = [NSMutableString stringWithString:s];
-    [r replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, r.length)];
-    [r replaceOccurrencesOfString:@"\"" withString:@"\\\"" options:0 range:NSMakeRange(0, r.length)];
-    [r replaceOccurrencesOfString:@"\n" withString:@"\\n"  options:0 range:NSMakeRange(0, r.length)];
-    [r replaceOccurrencesOfString:@"\r" withString:@"\\r"  options:0 range:NSMakeRange(0, r.length)];
-    [r replaceOccurrencesOfString:@"\t" withString:@"\\t"  options:0 range:NSMakeRange(0, r.length)];
+    NSMutableString *r = [NSMutableString stringWithCapacity:s.length + 16];
+    NSUInteger len = s.length, runStart = 0;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar ch = [s characterAtIndex:i];
+        NSString *esc = nil;
+        switch (ch) {
+            case '\\': esc = @"\\\\"; break;
+            case '"':  esc = @"\\\""; break;
+            case '\n': esc = @"\\n";  break;
+            case '\r': esc = @"\\r";  break;
+            case '\t': esc = @"\\t";  break;
+            case '\b': esc = @"\\b";  break;
+            case '\f': esc = @"\\f";  break;
+            default:
+                // JSON forbids raw control characters inside strings
+                if (ch < 0x20) esc = [NSString stringWithFormat:@"\\u%04x", ch];
+        }
+        if (esc) {
+            if (i > runStart) [r appendString:[s substringWithRange:NSMakeRange(runStart, i - runStart)]];
+            [r appendString:esc];
+            runStart = i + 1;
+        }
+    }
+    if (len > runStart) [r appendString:[s substringWithRange:NSMakeRange(runStart, len - runStart)]];
     return r;
 }
 

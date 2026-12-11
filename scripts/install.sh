@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cider installer — downloads the latest release from GitHub
-# Usage: curl -fsSL https://raw.githubusercontent.com/A-dub/cider/master/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/A-dub/cider/master/scripts/install.sh | bash
 
 set -euo pipefail
 

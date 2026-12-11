@@ -1552,6 +1552,15 @@ void cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput) {
 // msg send — send a text message via AppleScript
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Escape a string for use inside an AppleScript double-quoted literal.
+// Everything interpolated into a script goes through this: an unescaped quote
+// would end the literal and the rest of the value would run as AppleScript.
+static NSString *asEscape(NSString *s) {
+    if (!s) return @"";
+    NSString *e = [s stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    return [e stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+}
+
 int cmdMsgSend(const char *recipient, NSString *text, NSString *service) {
     if (!text || [text length] == 0) {
         fprintf(stderr, "No message text provided.\n");
@@ -1561,11 +1570,7 @@ int cmdMsgSend(const char *recipient, NSString *text, NSString *service) {
     NSString *addr = [NSString stringWithUTF8String:recipient];
     NSString *svc = service ?: @"iMessage";
 
-    // Escape text for AppleScript
-    NSString *escaped = [text stringByReplacingOccurrencesOfString:@"\\"
-                                                       withString:@"\\\\"];
-    escaped = [escaped stringByReplacingOccurrencesOfString:@"\""
-                                                withString:@"\\\""];
+    NSString *escaped = asEscape(text);
 
     NSString *script = [NSString stringWithFormat:
         @"tell application \"Messages\"\n"
@@ -1574,7 +1579,7 @@ int cmdMsgSend(const char *recipient, NSString *text, NSString *service) {
         @"  send \"%@\" to targetBuddy\n"
         @"end tell",
         [svc isEqualToString:@"SMS"] ? @"SMS" : @"iMessage",
-        addr, escaped];
+        asEscape(addr), escaped];
 
     NSString *errMsg = nil;
     runAppleScript(script, &errMsg);
@@ -1612,7 +1617,7 @@ int cmdMsgAttach(const char *recipient, NSString *filePath, NSString *service) {
         @"  send theFile to targetBuddy\n"
         @"end tell",
         [svc isEqualToString:@"SMS"] ? @"SMS" : @"iMessage",
-        addr, filePath];
+        asEscape(addr), asEscape(filePath)];
 
     NSString *errMsg = nil;
     runAppleScript(script, &errMsg);
@@ -1716,16 +1721,13 @@ int cmdMsgGroupNew(int addrCount, char *addresses[], NSString *message,
     [script appendString:@"  set theChat to make new text chat with properties {participants:{"];
     for (int i = 0; i < addrCount; i++) {
         if (i > 0) [script appendString:@", "];
-        [script appendFormat:@"participant \"%s\" of targetService",
-            addresses[i]];
+        [script appendFormat:@"participant \"%@\" of targetService",
+            asEscape([NSString stringWithUTF8String:addresses[i]])];
     }
     [script appendString:@"}}\n"];
 
     if (message && [message length] > 0) {
-        NSString *escaped = [message stringByReplacingOccurrencesOfString:@"\\"
-                                                              withString:@"\\\\"];
-        escaped = [escaped stringByReplacingOccurrencesOfString:@"\""
-                                                    withString:@"\\\""];
+        NSString *escaped = asEscape(message);
         [script appendFormat:@"  send \"%@\" to theChat\n", escaped];
     }
 

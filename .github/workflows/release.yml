@@ -14,17 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Build through the Makefile so the release always compiles the same
+      # sources and flags as a local build.
       - name: Build (Apple Silicon)
-        run: |
-          clang -framework Foundation -framework CoreData \
-            -arch arm64 -Isrc \
-            -O2 -o cider-arm64 src/main.m src/core.m src/notes.m src/reminders.m src/sync.m
+        run: make CC="clang -arch arm64 -O2" TARGET=cider-arm64
 
       - name: Build (Intel)
-        run: |
-          clang -framework Foundation -framework CoreData \
-            -arch x86_64 -Isrc \
-            -O2 -o cider-x86_64 src/main.m src/core.m src/notes.m src/reminders.m src/sync.m
+        run: make CC="clang -arch x86_64 -O2" TARGET=cider-x86_64
 
       - name: Create Universal Binary
         run: |
