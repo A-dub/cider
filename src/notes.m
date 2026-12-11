@@ -1158,41 +1158,59 @@ int cmdNotesDelete(NSUInteger idx) {
         return 0;
     }
 
-    // Mark the note for CloudKit deletion. markForDeletion sets ZMARKEDFORDELETION=YES
-    // on the ICCloudSyncingObject row while leaving the Core Data record intact.
-    // processPendingCloudObjects (called inside saveContext) then finds objects where
-    // needsToBeDeletedFromCloud returns YES (= markedForDeletion && isInCloud) and
-    // enqueues a CKModifyRecordsOperation with the note's record ID in the delete
-    // list. The previous approach called ICNote.deleteNote: which removed the record
-    // from Core Data before CloudKit could read its CKRecord ID, so no tombstone was
-    // ever pushed and the note lingered on iCloud.com indefinitely.
+    // Delete the way Notes itself does: move the note to the account's
+    // Recently Deleted folder. That is an ordinary change to the note, so
+    // Notes pushes it to iCloud like any move, the note can be recovered for
+    // about 30 days, and it disappears from every device.
     //
-    // After saveContext pushes the CloudKit delete (3 s background wait), we call
-    // deleteFromLocalDatabase to remove the now-queued record from the local store.
-    @try {
-        ((void (*)(id, SEL))objc_msgSend)(
-            note, NSSelectorFromString(@"markForDeletion"));
-    } @catch (NSException *e) {
-        // Note already gone — nothing to do.
+    // The earlier approach marked the note for deletion and then removed the
+    // local record at once. cider does not talk to iCloud itself (Notes does),
+    // so the record was gone before Notes could push the deletion, and a note
+    // that had already synced simply downloaded again a few minutes later.
+    id oldFolder = ((id (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"folder"));
+    BOOL inTrash = oldFolder && ((BOOL (*)(id, SEL))objc_msgSend)(oldFolder, NSSelectorFromString(@"isTrashFolder"));
+    id account = nil, trash = nil;
+    @try { account = [note valueForKey:@"account"]; } @catch (NSException *e) {}
+    if (!account && oldFolder) { @try { account = [oldFolder valueForKey:@"account"]; } @catch (NSException *e) {} }
+    if (account && [account respondsToSelector:NSSelectorFromString(@"trashFolder")])
+        trash = ((id (*)(id, SEL))objc_msgSend)(account, NSSelectorFromString(@"trashFolder"));
+
+    if (trash && !inTrash) {
+        @try {
+            if ([note respondsToSelector:NSSelectorFromString(@"notifyAttachmentsNoteWillMoveToRecentlyDeletedFolder")])
+                ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"notifyAttachmentsNoteWillMoveToRecentlyDeletedFolder"));
+        } @catch (NSException *e) {}
+        ((void (*)(id, SEL, id))objc_msgSend)(note, NSSelectorFromString(@"setFolder:"), trash);
+        // Recently Deleted counts its 30 days from when the note arrived there.
+        @try { [note setValue:[NSDate date] forKey:@"folderModificationDate"]; } @catch (NSException *e) {}
+        ((void (*)(id, SEL, id))objc_msgSend)(note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"delete");
+        ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"updateParentReferenceIfNecessary"));
+        @try {
+            ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+                note, NSSelectorFromString(@"persistMoveActivityEventForObject:fromParentObject:toParentObject:"),
+                note, oldFolder, trash);
+        } @catch (NSException *e) {}
+        ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"persistPendingChanges"));
+        if (!saveContext()) {
+            fprintf(stderr, "Error: Failed to delete note\n");
+            return 1;
+        }
+        printf("Deleted: \"%s\" (moved to Recently Deleted)\n", [t UTF8String]);
+        return 0;
     }
 
-    if (saveContext()) {
-        // CloudKit delete operation is now queued. Remove the (now-flagged) record
-        // from the local persistent store so cider stops showing it.
-        @try {
-            ((void (*)(id, SEL))objc_msgSend)(
-                note, NSSelectorFromString(@"deleteFromLocalDatabase"));
-            NSError *localErr = nil;
-            ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(
-                g_moc, @selector(save:), &localErr);
-        } @catch (NSException *e) {
-            // already removed
-        }
-        printf("Deleted: \"%s\"\n", [t UTF8String]);
-    } else {
+    // Already in Recently Deleted (or the account has no such folder): delete
+    // for good. The record stays, flagged, until Notes has told iCloud; every
+    // cider query already leaves flagged notes out.
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(note, NSSelectorFromString(@"updateChangeCountWithReason:"), @"delete");
+        ((void (*)(id, SEL))objc_msgSend)(note, NSSelectorFromString(@"markForDeletion"));
+    } @catch (NSException *e) {}
+    if (!saveContext()) {
         fprintf(stderr, "Error: Failed to delete note\n");
         return 1;
     }
+    printf("Deleted: \"%s\" (permanently)\n", [t UTF8String]);
     return 0;
 }
 
@@ -2023,19 +2041,10 @@ int cmdNotesSearch(NSString *query, BOOL jsonOutput, BOOL useRegex,
     }
     BOOL hasDateFilter = (afterDate || beforeDate);
 
-    if (!useRegex && !bodyOnly && !folder && !hasDateFilter && !tagFilter) {
-        // Fast path: Core Data predicate (existing behavior)
-        NSPredicate *pred;
-        if (titleOnly) {
-            pred = [NSPredicate predicateWithFormat:@"title CONTAINS[cd] %@", query];
-        } else {
-            pred = [NSPredicate predicateWithFormat:
-                @"(title CONTAINS[cd] %@) OR (snippet CONTAINS[cd] %@)",
-                query, query];
-        }
-        results = fetchNotes(pred);
-    } else {
-        // Client-side filtering: regex, body-only, folder-scoped, or date-filtered
+    {
+        // Always read each note's full text. A database query on the title and
+        // preview line was faster, but it missed text further down a note and
+        // returned notes sitting in Recently Deleted.
         NSArray *candidates = filteredNotes(folder);
         NSRegularExpression *regex = nil;
         if (useRegex) {

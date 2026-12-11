@@ -159,7 +159,7 @@ void printNotesSubcommandHelp(const char *sub) {
 "  echo \"new content\" | cider notes edit 5\n"
         );
     } else if (strcmp(sub, "delete") == 0) {
-        printf("cider notes delete <N>\n\n  Delete note N.\n");
+        printf("cider notes delete <N>\n\n  Delete note N: it moves to Recently Deleted, where Notes keeps it for\n  about 30 days. Deleting a note that is already there removes it for good.\n  Asks y/N first (answer on stdin when scripting).\n");
     } else if (strcmp(sub, "move") == 0) {
         printf(
 "cider notes move <N> <folder>\n"

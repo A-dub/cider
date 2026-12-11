@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <notify.h>
 
-#define VERSION "4.5.0"
+#define VERSION "4.5.1"
 #define ATTACHMENT_MARKER ((unichar)0xFFFC)
 
 // Must match CIDER_HELPER_VERSION in helper/msghelper.m

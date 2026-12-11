@@ -129,7 +129,7 @@ echo "New line" | cider notes append 3
 echo "Intro line" | cider notes prepend 3
 printf "no trailing newline" | cider notes append 3 --no-newline
 
-# Delete
+# Delete (moves to Recently Deleted, recoverable for about 30 days; asks y/N)
 cider notes delete 3
 
 # Move to a folder
@@ -508,7 +508,7 @@ That's it. No process injection, no kill/restart, no entitlement workarounds. Th
 | **Character formatting** | CRDT attributes: `TTHints` (bold/italic bitmask), `TTUnderline`, `TTStrikethrough` |
 | **List / view / search** | Core Data fetch via `ICNoteContext` |
 | **Create** | Core Data insert + CRDT text + `saveNoteData` |
-| **Delete** | AppleScript tombstone → `setMarkedForDeletion:YES` → `saveContext` |
+| **Delete** | Moves the note to the account's Recently Deleted folder (`setFolder:` + `updateChangeCountWithReason:`), as Notes does; Notes pushes it to iCloud |
 | **CloudKit sync** | Darwin notification → Notes.app → CloudKit (no direct CKContainer access) |
 | **Tables** | `ICTable` / `ICTableModel` — `insertRowAtIndex:`, `setAttributedString:columnIndex:rowIndex:` |
 | **Checklists** | `ICTTParagraphStyle` style=103 + `ICTTTodo` for check state |
