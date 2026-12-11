@@ -1548,16 +1548,15 @@ static int handleRemComplete(int argc, char *argv[]) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static NSString *collectTextOrStdinMsg(int argc, char *argv[], int startIdx) {
-    if (startIdx < argc) {
-        NSMutableArray *parts = [NSMutableArray array];
-        for (int i = startIdx; i < argc; i++) {
-            NSString *arg = [NSString stringWithUTF8String:argv[i]];
-            if ([arg hasPrefix:@"--"]) break;
-            [parts addObject:arg];
-        }
-        if (parts.count > 0)
-            return [parts componentsJoinedByString:@" "];
+    // Everything that is not one of the msg flags (or a flag's value) is text
+    NSMutableArray *parts = [NSMutableArray array];
+    for (int i = startIdx; i < argc; i++) {
+        if (strcmp(argv[i], "--service") == 0 || strcmp(argv[i], "--pick") == 0) { i++; continue; }
+        if (strcmp(argv[i], "--dry-run") == 0 || strcmp(argv[i], "--json") == 0) continue;
+        [parts addObject:[NSString stringWithUTF8String:argv[i]]];
     }
+    if (parts.count > 0)
+        return [parts componentsJoinedByString:@" "];
     // Try stdin
     if (!isatty(STDIN_FILENO)) {
         NSFileHandle *fh = [NSFileHandle fileHandleWithStandardInput];
@@ -1578,8 +1577,7 @@ static int handleMsgList(int argc, char *argv[]) {
     NSUInteger limit = limitStr ? (NSUInteger)[limitStr intValue] : 0;
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     NSString *service = argValue(argc, argv, 3, "--service", NULL);
-    cmdMsgList(limit, jsonOut, service);
-    return 0;
+    return cmdMsgList(limit, jsonOut, service);
 }
 
 static int handleMsgContext(int argc, char *argv[]) {
@@ -1597,8 +1595,7 @@ static int handleMsgContext(int argc, char *argv[]) {
     const char *dir = NULL;
     if (argHasFlag(argc, argv, 4, "--before", NULL)) dir = "before";
     else if (argHasFlag(argc, argv, 4, "--after", NULL)) dir = "after";
-    cmdMsgContext(argv[3], ctx, jsonOut, dir);
-    return 0;
+    return cmdMsgContext(argv[3], ctx, jsonOut, dir);
 }
 
 static int handleMsgShow(int argc, char *argv[]) {
@@ -1613,8 +1610,7 @@ static int handleMsgShow(int argc, char *argv[]) {
     NSString *beforeStr = argValue(argc, argv, 4, "--before", NULL);
     NSString *sortStr = argValue(argc, argv, 4, "--sort", NULL);
     BOOL sortAsc = sortStr && strcasecmp([sortStr UTF8String], "asc") == 0;
-    cmdMsgShow(argv[3], limit, jsonOut, afterStr, beforeStr, sortAsc);
-    return 0;
+    return cmdMsgShow(argv[3], limit, jsonOut, afterStr, beforeStr, sortAsc);
 }
 
 static int handleMsgSearch(int argc, char *argv[]) {
@@ -1710,16 +1706,14 @@ static int handleMsgSearch(int argc, char *argv[]) {
         return 0;
     }
 
-    cmdMsgSearch(query, limit, jsonOut, sortAsc, NO);
-    return 0;
+    return cmdMsgSearch(query, limit, jsonOut, sortAsc, NO);
 }
 
 static int handleMsgCount(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     const char *chatRef = NULL;
     if (argc >= 4 && argv[3][0] != '-') chatRef = argv[3];
-    cmdMsgCount(chatRef, jsonOut);
-    return 0;
+    return cmdMsgCount(chatRef, jsonOut);
 }
 
 static int handleMsgContacts(int argc, char *argv[]) {
@@ -1727,8 +1721,7 @@ static int handleMsgContacts(int argc, char *argv[]) {
     NSUInteger limit = limitStr ? (NSUInteger)[limitStr intValue] : 0;
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
     NSString *service = argValue(argc, argv, 3, "--service", NULL);
-    cmdMsgContacts(limit, jsonOut, service);
-    return 0;
+    return cmdMsgContacts(limit, jsonOut, service);
 }
 
 static int handleMsgInfo(int argc, char *argv[]) {
@@ -1737,8 +1730,7 @@ static int handleMsgInfo(int argc, char *argv[]) {
         return 1;
     }
     BOOL jsonOut = argHasFlag(argc, argv, 4, "--json", NULL);
-    cmdMsgInfo(argv[3], jsonOut);
-    return 0;
+    return cmdMsgInfo(argv[3], jsonOut);
 }
 
 static int handleMsgAttachments(int argc, char *argv[]) {
@@ -1749,44 +1741,47 @@ static int handleMsgAttachments(int argc, char *argv[]) {
     NSString *limitStr = argValue(argc, argv, 4, "--limit", "-n");
     NSUInteger limit = limitStr ? (NSUInteger)[limitStr intValue] : 0;
     BOOL jsonOut = argHasFlag(argc, argv, 4, "--json", NULL);
-    cmdMsgAttachments(argv[3], limit, jsonOut);
-    return 0;
+    return cmdMsgAttachments(argv[3], limit, jsonOut);
 }
 
 static int handleMsgSend(int argc, char *argv[]) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: cider msg send <recipient> <message>\n");
+    if (argc < 4 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg send <who> <message> [--service S] [--pick N] [--dry-run] [--json]\n");
         return 1;
     }
     NSString *service = argValue(argc, argv, 4, "--service", NULL);
+    NSString *pickStr = argValue(argc, argv, 4, "--pick", NULL);
+    BOOL dryRun = argHasFlag(argc, argv, 4, "--dry-run", NULL);
+    BOOL jsonOut = argHasFlag(argc, argv, 4, "--json", NULL);
     NSString *text = collectTextOrStdinMsg(argc, argv, 4);
-    if (!text) {
+    if (!text || text.length == 0) {
         fprintf(stderr, "No message provided. Provide text or pipe via stdin.\n");
         return 1;
     }
-    return cmdMsgSend(argv[3], text, service);
+    return cmdMsgSend(argv[3], text, service, pickStr ? [pickStr integerValue] : 0, dryRun, jsonOut);
 }
 
 static int handleMsgAttachFile(int argc, char *argv[]) {
-    if (argc < 5) {
-        fprintf(stderr, "Usage: cider msg attach <recipient> <file>\n");
+    if (argc < 5 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg attach <who> <file> [--service S] [--pick N] [--dry-run] [--json]\n");
         return 1;
     }
     NSString *service = argValue(argc, argv, 5, "--service", NULL);
-    NSString *filePath = [NSString stringWithUTF8String:argv[4]];
-    // Expand ~ in path
-    filePath = [filePath stringByExpandingTildeInPath];
-    return cmdMsgAttach(argv[3], filePath, service);
+    NSString *pickStr = argValue(argc, argv, 5, "--pick", NULL);
+    BOOL dryRun = argHasFlag(argc, argv, 5, "--dry-run", NULL);
+    BOOL jsonOut = argHasFlag(argc, argv, 5, "--json", NULL);
+    NSString *filePath = [[NSString stringWithUTF8String:argv[4]] stringByExpandingTildeInPath];
+    return cmdMsgAttach(argv[3], filePath, service, pickStr ? [pickStr integerValue] : 0, dryRun, jsonOut);
 }
 
 static int handleMsgReact(int argc, char *argv[]) {
-    if (argc < 5) {
-        fprintf(stderr, "Usage: cider msg react <chat> <msg-index> <reaction>\n"
-                        "  Reactions: love, like, dislike, laugh, emphasize, question\n");
+    if (argc < 6) {
+        fprintf(stderr, "Usage: cider msg react <chat> <message> <reaction> [--remove]\n"
+                        "  <message>   a message id, or N for the Nth most recent message\n"
+                        "  <reaction>  love, like, dislike, laugh, emphasize, question\n");
         return 1;
     }
-    return cmdMsgReact(argv[3], atoi(argv[4]),
-                       argc >= 6 ? argv[5] : NULL);
+    return cmdMsgReact(argv[3], argv[4], argv[5], argHasFlag(argc, argv, 6, "--remove", NULL));
 }
 
 static int handleMsgRead(int argc, char *argv[]) {
@@ -1806,27 +1801,36 @@ static int handleMsgUnread(int argc, char *argv[]) {
 }
 
 static int handleMsgDelete(int argc, char *argv[]) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: cider msg delete <chat>\n");
+    NSString *message = argValue(argc, argv, 3, "--message", NULL);
+    BOOL yes = argHasFlag(argc, argv, 3, "--yes", "-y");
+    if (message) return cmdMsgDelete(NULL, [message UTF8String], yes);
+    if (argc < 4 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg delete --message <message-id>\n"
+                        "       cider msg delete <chat> [--yes]\n");
         return 1;
     }
-    return cmdMsgDelete(argv[3]);
+    return cmdMsgDelete(argv[3], NULL, yes);
 }
 
 static int handleMsgTyping(int argc, char *argv[]) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: cider msg typing <chat>\n");
+    if (argc < 4 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg typing <chat> [--seconds N] [--stop]\n");
         return 1;
     }
-    return cmdMsgTyping(argv[3]);
+    NSString *secs = argValue(argc, argv, 4, "--seconds", NULL);
+    return cmdMsgTyping(argv[3], secs ? [secs doubleValue] : 5.0, argHasFlag(argc, argv, 4, "--stop", NULL));
 }
 
 static int handleMsgEdit(int argc, char *argv[]) {
-    if (argc < 5) {
-        fprintf(stderr, "Usage: cider msg edit <message-guid> <new-text>\n");
+    if (argc < 4 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg edit <message-id> <new-text>\n");
         return 1;
     }
     NSString *text = collectTextOrStdinMsg(argc, argv, 4);
+    if (!text || text.length == 0) {
+        fprintf(stderr, "No new text provided. Provide text or pipe via stdin.\n");
+        return 1;
+    }
     return cmdMsgEdit(argv[3], text);
 }
 
@@ -1836,6 +1840,18 @@ static int handleMsgUnsend(int argc, char *argv[]) {
         return 1;
     }
     return cmdMsgUnsend(argv[3]);
+}
+
+static int handleMsgHelper(int argc, char *argv[]) {
+    return cmdMsgHelper(argc >= 4 ? argv[3] : "status");
+}
+
+static int handleMsgLookup(int argc, char *argv[]) {
+    if (argc < 4 || argv[3][0] == '-') {
+        fprintf(stderr, "Usage: cider msg lookup <name or number> [--json]\n");
+        return 1;
+    }
+    return cmdMsgLookup([NSString stringWithUTF8String:argv[3]], argHasFlag(argc, argv, 4, "--json", NULL));
 }
 
 static int handleMsgGroup(int argc, char *argv[]) {
@@ -1901,8 +1917,7 @@ static int handleMsgGroup(int argc, char *argv[]) {
 
 static int handleMsgSchedule(int argc, char *argv[]) {
     BOOL jsonOut = argHasFlag(argc, argv, 3, "--json", NULL);
-    cmdMsgScheduleList(jsonOut);
-    return 0;
+    return cmdMsgScheduleList(jsonOut);
 }
 
 static int handleMsgCheck(int argc, char *argv[]) {
@@ -2070,9 +2085,9 @@ static const CiderCommand g_commands[] = {
     {"msg", "search",        NULL,       "Search all messages",
      "--limit -n --sort --fzf --json", handleMsgSearch},
     {"msg", "send",          NULL,       "Send a text message",
-     "--service", handleMsgSend},
+     "--service --pick --dry-run --json", handleMsgSend},
     {"msg", "attach",        NULL,       "Send a file attachment",
-     "--service", handleMsgAttachFile},
+     "--service --pick --dry-run --json", handleMsgAttachFile},
     {"msg", "info",          NULL,       "Chat details & participants",
      "--json", handleMsgInfo},
     {"msg", "count",         NULL,       "Message statistics",
@@ -2087,20 +2102,24 @@ static const CiderCommand g_commands[] = {
      "--json", handleMsgSchedule},
     {"msg", "check",         NULL,       "Check address in history",
      NULL, handleMsgCheck},
-    {"msg", "react",         NULL,       "Send tapback (Private API)",
-     NULL, handleMsgReact},
-    {"msg", "read",          NULL,       "Mark chat as read (Private API)",
+    {"msg", "react",         NULL,       "Send tapback",
+     "--remove", handleMsgReact},
+    {"msg", "read",          NULL,       "Mark chat as read",
      NULL, handleMsgRead},
-    {"msg", "unread",        NULL,       "Mark chat unread (Private API)",
+    {"msg", "unread",        NULL,       "Mark chat unread",
      NULL, handleMsgUnread},
-    {"msg", "delete",        NULL,       "Delete a chat (Private API)",
-     NULL, handleMsgDelete},
-    {"msg", "typing",        NULL,       "Typing indicator (Private API)",
-     NULL, handleMsgTyping},
-    {"msg", "edit",          NULL,       "Edit a message (Private API)",
+    {"msg", "delete",        NULL,       "Delete a chat",
+     "--message --yes", handleMsgDelete},
+    {"msg", "typing",        NULL,       "Typing indicator",
+     "--seconds --stop", handleMsgTyping},
+    {"msg", "edit",          NULL,       "Edit a message",
      NULL, handleMsgEdit},
-    {"msg", "unsend",        NULL,       "Unsend a message (Private API)",
+    {"msg", "unsend",        NULL,       "Unsend a message",
      NULL, handleMsgUnsend},
+    {"msg", "lookup",        NULL,       "Numbers a contact name could mean",
+     "--json", handleMsgLookup},
+    {"msg", "helper",        NULL,       "cider's helper inside Messages",
+     NULL, handleMsgHelper},
     {"msg", "group",         NULL,       "Group chat operations",
      NULL, handleMsgGroup},
 };
@@ -2427,8 +2446,7 @@ int main(int argc, char *argv[]) {
             }
 
             if (argc == 2) {
-                cmdMsgList(0, NO, nil);
-                return 0;
+                return cmdMsgList(0, NO, nil);
             }
 
             NSString *sub = [NSString stringWithUTF8String:argv[2]];
@@ -2443,8 +2461,7 @@ int main(int argc, char *argv[]) {
             // Bare number → show chat
             if ([sub intValue] > 0 && [sub isEqualToString:
                 [NSString stringWithFormat:@"%d", [sub intValue]]]) {
-                cmdMsgShow([sub UTF8String], 0, NO, nil, nil, NO);
-                return 0;
+                return cmdMsgShow([sub UTF8String], 0, NO, nil, nil, NO);
             }
 
             const CiderCommand *entry = findCommand("msg", [sub UTF8String]);

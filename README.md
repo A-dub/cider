@@ -19,6 +19,7 @@ Cider doesn't have that problem.
 - **iCloud Notes** enabled — Cider reads and writes the iCloud-backed Notes store
 - **Clang** (Xcode Command Line Tools) — only needed if building from source
 - **No other dependencies** — no Python, no Homebrew, no pip, no gems
+- **Sending and changing messages** additionally needs System Integrity Protection off — see [The Messages helper](#the-messages-helper). Notes, Reminders and reading messages do not.
 
 Grant Full Disk Access: **System Settings → Privacy & Security → Full Disk Access → add your terminal app**, then restart your terminal.
 
@@ -30,7 +31,7 @@ Grant Full Disk Access: **System Settings → Privacy & Security → Full Disk A
 curl -fsSL https://raw.githubusercontent.com/A-dub/cider/master/scripts/install.sh | bash
 ```
 
-Downloads the latest release binary for your architecture and installs to `/usr/local/bin`.
+Downloads the latest release binary for your architecture and installs it to `/usr/local/bin`, with the Messages helper in `/usr/local/lib/cider`.
 
 ### Download manually
 
@@ -44,6 +45,10 @@ curl -fsSL -o cider https://github.com/A-dub/cider/releases/latest/download/cide
 curl -fsSL -o cider https://github.com/A-dub/cider/releases/latest/download/cider-x86_64
 
 chmod +x cider && sudo mv cider /usr/local/bin/
+
+# Optional: the helper for sending and changing messages
+curl -fsSL -o cider-msg-helper.dylib https://github.com/A-dub/cider/releases/latest/download/cider-msg-helper.dylib
+sudo mkdir -p /usr/local/lib/cider && sudo mv cider-msg-helper.dylib /usr/local/lib/cider/
 ```
 
 ### Build from source
@@ -54,7 +59,7 @@ cd cider
 make && sudo make install
 ```
 
-The Makefile links against `Foundation`, `CoreData`, and `Security` — all ship with macOS. Compiles in under a second.
+The Makefile links against `Foundation`, `CoreData`, `Security` and `Contacts` — all ship with macOS — and builds `cider` and the Messages helper. Compiles in a few seconds.
 
 ## Usage
 
@@ -363,56 +368,108 @@ cider sync backup
 
 Sync mirrors Apple Notes to local Markdown files with YAML frontmatter and extracts attachments. See [SYNC.md](docs/SYNC.md) for full documentation.
 
-### iMessage
+### Messages
 
 ```bash
-# List conversations
-cider msg list
-cider msg list --limit 20 --json
-
-# Show messages in a conversation
-cider msg show +14155551234
-cider msg show "Group Chat Name" --limit 50
-cider msg show +14155551234 --after 2026-01-01 --asc
-
-# Search messages
+# Read
+cider msg list --limit 20
+cider msg show "Ann Lee" --limit 50
+cider msg show 317-555-0100 --after 2026-01-01 --sort asc
 cider msg search "flight confirmation"
-cider msg search "meeting" --limit 100 --json
+cider msg context <message-id>             # the messages around one message
+cider msg info "Ann Lee"
+cider msg count "Ann Lee"
+cider msg attachments "Ann Lee"
+cider msg export "Ann Lee" -o chat.txt
+cider msg contacts                         # numbers and emails in your history
+cider msg check 317-555-0100               # is this number in your history?
+cider msg schedule                         # messages set to send later
 
-# Send a message
-cider msg send +14155551234 "Hello"
-cider msg send +14155551234 "Hello" --service SMS
+# Send
+cider msg send 317-555-0100 "Hello"
+cider msg send "Ann Lee" "Hello"           # by contact name
+echo "from a pipe" | cider msg send "Ann Lee"
+cider msg attach "Ann Lee" ~/Documents/file.pdf
+cider msg send "Ann Lee" "Hello" --dry-run # show who it would go to, send nothing
 
-# Send a file
-cider msg attach +14155551234 ~/Documents/file.pdf
-
-# React to a message
-cider msg react +14155551234 0 heart
-
-# Mark as read / unread
-cider msg read +14155551234
-cider msg unread +14155551234
-
-# Edit or unsend a message (iMessage only)
-cider msg edit <guid> "corrected text"
-cider msg unsend <guid>
-
-# Group chats
-cider msg group new +1415... +1650... "Opening message"
-cider msg group rename "chat-id" "New Name"
-cider msg group add "chat-id" +14155559999
-cider msg group leave "chat-id"
-
-# Export conversation
-cider msg export +14155551234 ~/Desktop/chat.json
-cider msg export +14155551234 ~/Desktop/chat.txt --format text
-
-# Message details
-cider msg info +14155551234
-cider msg count +14155551234
-cider msg contacts
-cider msg attachments +14155551234
+# Change
+cider msg react "Ann Lee" 1 love           # 1 = the most recent message
+cider msg react "Ann Lee" <message-id> laugh --remove
+cider msg edit <message-id> "corrected text"
+cider msg unsend <message-id>
+cider msg read "Ann Lee"
+cider msg unread "Ann Lee"
+cider msg typing "Ann Lee" --seconds 5
+cider msg delete --message <message-id>    # one message, to Recently Deleted
+cider msg delete "Ann Lee"                 # the whole conversation; asks first
 ```
+
+Wherever a command takes a person or a conversation you can give a phone
+number in any common spelling, an email address, a contact name, the
+conversation's number from `cider msg list`, or its full chat id. Message ids
+are printed by `send` and by `show --json`. Every command has `--help`, and
+the reading commands and `send`, `attach` and `lookup` take `--json`.
+
+#### Sending to a contact by name
+
+Names come from your Contacts. A name can mean more than one number, so cider
+is strict about it:
+
+- One person with one number: it sends.
+- One person with several numbers: it uses the one you already message. If
+  that does not settle it, it asks.
+- Two or more people match: **nothing is sent.** cider lists the matches and
+  exits with code 2. Choose with `--pick N`, or use the number itself.
+
+```bash
+$ cider msg lookup "ann"
+3 matches for "ann":
+  1. Ann Lee — mobile +13175550100 · last message Dec 9, 2026
+  2. Ann Lee (Acme Inc) — work +13175550142 · never messaged
+  3. Ann Leeson — mobile +13175550177 · last message Mar 2, 2025
+
+$ cider msg send "ann" "Running late" --pick 1
+```
+
+`lookup` shows the same numbered list that `--pick` counts from. Matching
+ignores case and accents, and looks at names, nicknames and organizations.
+
+#### The Messages helper
+
+Reading uses the Messages database directly. Sending and everything under
+"Change" go through a small library (`cider-msg-helper.dylib`) that cider loads
+into Messages.app, so they use the same internal calls the app itself uses.
+Nothing is clicked or typed on screen. This is the approach
+[BlueBubbles](https://bluebubbles.app) takes for its Private API.
+
+- It needs **System Integrity Protection turned off**; macOS will not load a
+  library into Messages otherwise. That is a real reduction in the Mac's
+  protection, so it suits a dedicated or home-server Mac more than a laptop.
+  Without it, reading still works and `send`/`attach` fall back to AppleScript.
+- The helper loads itself the first time a command needs it. Messages
+  restarts once when that happens. `cider msg helper status|start|stop|path`
+  controls it; set `CIDER_MSG_NO_RESTART=1` to forbid the restart.
+- Developed and tested on an Intel Mac running macOS 15. The release also
+  carries an Apple Silicon build of the helper, which has not been tested.
+- Contacts are read directly when your terminal has Contacts permission, and
+  through the helper otherwise.
+
+`CIDER_MSG_ALLOW` limits who cider may message. Set it to a comma-separated
+list of numbers or emails and cider refuses to send to, or change anything in,
+any other conversation. Useful for scripts and agents:
+
+```bash
+export CIDER_MSG_ALLOW=+13175550100
+```
+
+The helper takes its requests as files in a folder inside Messages' own data
+(`~/Library/Containers/com.apple.MobileSMS/Data/tmp/cider-msg`). Any program
+allowed to write there — which takes Full Disk Access or macOS's "access data
+from other apps" permission — can ask it to send, so treat that permission
+with the usual care. `cider msg helper stop` restarts Messages without it.
+
+Not built yet: `group rename`, `group add`, `group remove` and `group leave`.
+`group new` works through AppleScript.
 
 ## How Editing Works
 
@@ -460,7 +517,9 @@ That's it. No process injection, no kill/restart, no entitlement workarounds. Th
 | **Tags** | `ICInlineAttachment` + `ICHashtag` entities + `U+FFFC` markers |
 | **Folders** | `ICFolder` Core Data entity + `updateChangeCountWithReason:` |
 | **Sync** | Bidirectional Notes ↔ Markdown with SHA-256 change detection |
-| **iMessage** | Direct SQLite on `~/Library/Messages/chat.db` |
+| **Messages (read)** | Direct SQLite on `~/Library/Messages/chat.db`; text recovered from `attributedBody` when the plain column is empty |
+| **Messages (send, react, edit, unsend, read state, typing, delete)** | `IMCore` calls made by a helper library loaded into Messages.app (`helper/msghelper.m`), driven through a request folder |
+| **Contact names** | `Contacts.framework`, directly or through the helper |
 | **Reminders** | `NSAppleScript` (Reminders.app — only remaining AppleScript user) |
 | **Settings** | Special ICNote in the Notes store |
 
@@ -516,6 +575,20 @@ All ObjC calls to private APIs use `objc_msgSend` directly to avoid link-time sy
 | CloudKit sync | AppleScript | Darwin notification (same path as Notes.app) |
 | Dependencies | Python, Click, mistune, html2text | **None** |
 | Language | Python | Objective-C |
+
+## Testing
+
+```bash
+make test                      # Notes: only touches notes it creates in a "Cider Tests" folder
+make test-msg TO=317-555-0100  # Messages: sends real messages, only to the number you give
+```
+
+Both suites check their results in the underlying database rather than
+trusting exit codes, and both finish by verifying that nothing outside their
+own test data changed. `test-msg` should be pointed at your own number: it
+sets `CIDER_MSG_ALLOW` to it, uses a made-up address book for the
+contact-name tests, never confirms a whole-conversation delete, and removes
+the messages it sent when it is done (`--keep` leaves them).
 
 ## Troubleshooting
 

@@ -140,6 +140,41 @@ static NSString *messagesDBPath(void) {
             @"Library/Messages/chat.db"];
 }
 
+// On recent macOS the `text` column is often empty and the words live only in
+// `attributedBody`, an archived NSAttributedString. This turns that back into
+// plain text.
+static NSString *textFromAttributedBody(NSData *data) {
+    if (data.length == 0) return nil;
+    @try {
+        id obj = [NSUnarchiver unarchiveObjectWithData:data];
+        if ([obj isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)obj string];
+        if ([obj isKindOfClass:[NSString class]]) return obj;
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+// SQL function msgtext(text, attributedBody): the message's words, from
+// whichever of the two columns has them.
+static void sqlMsgText(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    if (argc != 2) { sqlite3_result_null(ctx); return; }
+    if (sqlite3_value_type(argv[0]) != SQLITE_NULL && sqlite3_value_bytes(argv[0]) > 0) {
+        sqlite3_result_value(ctx, argv[0]);
+        return;
+    }
+    if (sqlite3_value_type(argv[1]) == SQLITE_BLOB) {
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:sqlite3_value_blob(argv[1])
+                                          length:(NSUInteger)sqlite3_value_bytes(argv[1])];
+            NSString *text = textFromAttributedBody(data);
+            if (text) {
+                sqlite3_result_text(ctx, [text UTF8String], -1, SQLITE_TRANSIENT);
+                return;
+            }
+        }
+    }
+    sqlite3_result_value(ctx, argv[0]);
+}
+
 BOOL openMessagesDB(void) {
     if (g_msgDB) return YES;
     NSString *path = messagesDBPath();
@@ -154,6 +189,8 @@ BOOL openMessagesDB(void) {
         g_msgDB = NULL;
         return NO;
     }
+    sqlite3_create_function(g_msgDB, "msgtext", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                            NULL, sqlMsgText, NULL, NULL);
     return YES;
 }
 
@@ -162,6 +199,11 @@ void closeMessagesDB(void) {
         sqlite3_close(g_msgDB);
         g_msgDB = NULL;
     }
+}
+
+// The open message database, for msgapi.m (NULL if it cannot be opened).
+struct sqlite3 *msgDB(void) {
+    return openMessagesDB() ? g_msgDB : NULL;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -211,103 +253,94 @@ static NSString *formatMsgDateShort(NSDate *date) {
 //   - Email: "user@example.com"
 //   - Chat index from list: "1", "2", etc.
 static NSString *resolveChatGUID(const char *input) {
-    NSString *s = [NSString stringWithUTF8String:input];
-
-    // Already a full GUID
-    if ([s containsString:@";"])
-        return s;
-
-    // Numeric index — look up from chat list
-    int idx = atoi(input);
-    if (idx > 0) {
-        sqlite3_stmt *stmt;
-        const char *sql =
-            "SELECT c.guid FROM chat c "
-            "JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID "
-            "JOIN message m ON m.ROWID = cmj.message_id "
-            "GROUP BY c.ROWID "
-            "ORDER BY MAX(m.date) DESC "
-            "LIMIT 1 OFFSET ?";
-        if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int(stmt, 1, idx - 1);
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                NSString *guid = [NSString stringWithUTF8String:
-                    (const char *)sqlite3_column_text(stmt, 0)];
-                sqlite3_finalize(stmt);
-                return guid;
-            }
-            sqlite3_finalize(stmt);
-        }
-        return nil;
-    }
-
-    // Phone/email — try to find matching chat
-    sqlite3_stmt *stmt;
-    const char *sql =
-        "SELECT guid FROM chat WHERE chat_identifier = ? "
-        "ORDER BY ROWID DESC LIMIT 1";
-    if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, [s UTF8String], -1, SQLITE_STATIC);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            NSString *guid = [NSString stringWithUTF8String:
-                (const char *)sqlite3_column_text(stmt, 0)];
-            sqlite3_finalize(stmt);
-            return guid;
-        }
-        sqlite3_finalize(stmt);
-    }
-
-    // Try with iMessage prefix
-    NSString *tryGUID = [NSString stringWithFormat:@"iMessage;-;%@", s];
-    sql = "SELECT guid FROM chat WHERE guid = ?";
-    if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, [tryGUID UTF8String], -1, SQLITE_STATIC);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            sqlite3_finalize(stmt);
-            return tryGUID;
-        }
-        sqlite3_finalize(stmt);
-    }
-
-    // Try SMS
-    tryGUID = [NSString stringWithFormat:@"SMS;-;%@", s];
-    sql = "SELECT guid FROM chat WHERE guid = ?";
-    if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, [tryGUID UTF8String], -1, SQLITE_STATIC);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            sqlite3_finalize(stmt);
-            return tryGUID;
-        }
-        sqlite3_finalize(stmt);
-    }
-
-    return nil;
+    // Chat number, phone number in any spelling, email, contact name or full id
+    NSString *why = nil;
+    NSString *guid = msgResolveChatGUID(input, &why);
+    if (!guid && why) fprintf(stderr, "%s\n", [why UTF8String]);
+    return guid;
 }
 
-// Get display name for a chat
-static NSString *chatDisplayName(const char *guid, const char *chatIdent,
-                                  const char *displayName, const char *service) {
-    // Use display_name if available (group chats)
-    if (displayName && strlen(displayName) > 0)
-        return [NSString stringWithUTF8String:displayName];
+// A phone number or email as a contact name, or unchanged when there is no
+// match or Contacts cannot be read (see contacts.m).
+static NSString *resolveContactName(NSString *handle) {
+    return ciderContactNameForHandle(handle);
+}
 
-    // Try to get contact name from Contacts
-    if (chatIdent && strlen(chatIdent) > 0) {
-        NSString *ident = [NSString stringWithUTF8String:chatIdent];
-        // Look up in handle table for a better name — but chat.db
-        // doesn't store contact names. Return the identifier.
-        return ident;
+// Build a participant list string for an unnamed group chat.
+// Queries chat_handle_join, resolves each handle via resolveContactName.
+// Returns "Alice, Bob, Carol" or "Alice, Bob & 3 more" for large groups.
+static NSString *groupParticipantNames(int64_t chatRowId) {
+    if (!g_msgDB || chatRowId <= 0) return nil;
+
+    const char *sql =
+        "SELECT h.id FROM handle h "
+        "JOIN chat_handle_join chj ON chj.handle_id = h.ROWID "
+        "WHERE chj.chat_id = ? ORDER BY h.id";
+
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return nil;
+
+    sqlite3_bind_int64(stmt, 1, chatRowId);
+
+    NSMutableArray *names = [NSMutableArray array];
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *addr = (const char *)sqlite3_column_text(stmt, 0);
+        if (addr) {
+            NSString *handle = [NSString stringWithUTF8String:addr];
+            [names addObject:resolveContactName(handle)];
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (names.count == 0) return nil;
+
+    if (names.count <= 3)
+        return [names componentsJoinedByString:@", "];
+
+    NSArray *first3 = [names subarrayWithRange:NSMakeRange(0, 3)];
+    NSUInteger more = names.count - 3;
+    return [NSString stringWithFormat:@"%@ & %lu more",
+            [first3 componentsJoinedByString:@", "], (unsigned long)more];
+}
+
+// Get display name for a chat.
+// Resolution order:
+//   1. Named group (style==43, displayName set) → displayName
+//   2. Unnamed group (style==43, no displayName) → participant names from handle table
+//   3. 1-to-1 → contact name lookup from Contacts.framework → fallback to chatIdent
+static NSString *chatDisplayName(const char *guid, const char *chatIdent,
+                                  const char *displayName, const char *service,
+                                  int64_t chatRowId, int style) {
+    BOOL isGroup = (style == 43);
+
+    if (isGroup) {
+        if (displayName && strlen(displayName) > 0)
+            return [NSString stringWithUTF8String:displayName];
+        // Unnamed group — build participant list
+        NSString *participants = groupParticipantNames(chatRowId);
+        if (participants) return participants;
+        // Fallback: chatIdent or guid
+        if (chatIdent && strlen(chatIdent) > 0)
+            return [NSString stringWithUTF8String:chatIdent];
+        return guid ? [NSString stringWithUTF8String:guid] : @"?";
     }
 
-    return [NSString stringWithUTF8String:guid];
+    // 1-to-1: resolve via Contacts
+    if (chatIdent && strlen(chatIdent) > 0) {
+        NSString *ident = [NSString stringWithUTF8String:chatIdent];
+        return resolveContactName(ident);
+    }
+
+    return guid ? [NSString stringWithUTF8String:guid] : @"?";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg list — list conversations
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
-    if (!openMessagesDB()) return;
+int cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
+    if (!openMessagesDB()) return 1;
 
     NSMutableString *sql = [NSMutableString stringWithString:
         @"SELECT c.ROWID, c.guid, c.chat_identifier, c.display_name, "
@@ -316,7 +349,7 @@ void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
         @"(SELECT MAX(m2.date) FROM message m2 "
         @" JOIN chat_message_join cmj2 ON cmj2.message_id = m2.ROWID "
         @" WHERE cmj2.chat_id = c.ROWID) as last_date, "
-        @"(SELECT m3.text FROM message m3 "
+        @"(SELECT msgtext(m3.text, m3.attributedBody) FROM message m3 "
         @" JOIN chat_message_join cmj3 ON cmj3.message_id = m3.ROWID "
         @" WHERE cmj3.chat_id = c.ROWID ORDER BY m3.date DESC LIMIT 1) as last_msg, "
         @"(SELECT COUNT(*) FROM chat_handle_join WHERE chat_id = c.ROWID) as participant_count "
@@ -337,7 +370,7 @@ void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, [sql UTF8String], -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     if (jsonOutput) {
@@ -355,8 +388,9 @@ void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
             const char *lastMsg = (const char *)sqlite3_column_text(stmt, 8);
             int participantCount = sqlite3_column_int(stmt, 9);
 
+            int64_t chatRowId = sqlite3_column_int64(stmt, 0);
             NSDate *date = dateFromChatDB(lastDate);
-            NSString *name = chatDisplayName(guid, chatIdent, displayName, svc);
+            NSString *name = chatDisplayName(guid, chatIdent, displayName, svc, chatRowId, style);
 
             printf("  {\n");
             printf("    \"index\": %d,\n", idx + 1);
@@ -392,8 +426,9 @@ void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
             int64_t lastDate = sqlite3_column_int64(stmt, 7);
             const char *lastMsg = (const char *)sqlite3_column_text(stmt, 8);
 
+            int64_t chatRowId = sqlite3_column_int64(stmt, 0);
             NSDate *date = dateFromChatDB(lastDate);
-            NSString *name = chatDisplayName(guid, chatIdent, displayName, svc);
+            NSString *name = chatDisplayName(guid, chatIdent, displayName, svc, chatRowId, style);
             NSString *svcShort = nil;
             if (svc) {
                 NSString *svcStr = [NSString stringWithUTF8String:svc];
@@ -426,24 +461,25 @@ void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service) {
     }
 
     sqlite3_finalize(stmt);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg show — view messages in a conversation
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
+int cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
                 NSString *afterStr, NSString *beforeStr, BOOL sortAsc) {
-    if (!openMessagesDB()) return;
+    if (!openMessagesDB()) return 1;
 
     NSString *chatGUID = resolveChatGUID(chatRef);
     if (!chatGUID) {
         fprintf(stderr, "Chat not found: %s\n", chatRef);
-        return;
+        return 1;
     }
 
     NSMutableString *sql = [NSMutableString stringWithString:
-        @"SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+        @"SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
         @"m.handle_id, m.cache_has_attachments, m.associated_message_type, "
         @"m.associated_message_guid, m.subject, m.date_read, "
         @"m.date_delivered, m.is_read, m.is_sent, m.is_delivered, "
@@ -458,19 +494,22 @@ void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
         @"LEFT JOIN handle h ON h.ROWID = m.handle_id "
         @"WHERE c.guid = ? "];
 
+    // Message dates are nanoseconds since 2001; keep far-future dates in range.
+    int64_t (^stamp)(NSDate *) = ^int64_t(NSDate *d) {
+        double ns = [d timeIntervalSinceReferenceDate] * 1e9;
+        if (ns > 9.0e18) return (int64_t)9.0e18;
+        if (ns < -9.0e18) return (int64_t)-9.0e18;
+        return (int64_t)ns;
+    };
     if (afterStr) {
         NSDate *afterDate = parseDateString(afterStr);
-        if (afterDate) {
-            int64_t ts = (int64_t)([afterDate timeIntervalSinceReferenceDate] * 1e9);
-            [sql appendFormat:@"AND m.date >= %lld ", ts];
-        }
+        if (!afterDate) { fprintf(stderr, "Error: cannot read the date \"%s\"\n", [afterStr UTF8String]); return 1; }
+        [sql appendFormat:@"AND m.date >= %lld ", stamp(afterDate)];
     }
     if (beforeStr) {
         NSDate *beforeDate = parseDateString(beforeStr);
-        if (beforeDate) {
-            int64_t ts = (int64_t)([beforeDate timeIntervalSinceReferenceDate] * 1e9);
-            [sql appendFormat:@"AND m.date <= %lld ", ts];
-        }
+        if (!beforeDate) { fprintf(stderr, "Error: cannot read the date \"%s\"\n", [beforeStr UTF8String]); return 1; }
+        [sql appendFormat:@"AND m.date <= %lld ", stamp(beforeDate)];
     }
 
     [sql appendFormat:@"ORDER BY m.date %s ", sortAsc ? "ASC" : "DESC"];
@@ -484,7 +523,7 @@ void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, [sql UTF8String], -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     sqlite3_bind_text(stmt, 1, [chatGUID UTF8String], -1, SQLITE_STATIC);
@@ -547,7 +586,7 @@ void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
         if (threadGuid) msg[@"thread_originator_guid"] = [NSString stringWithUTF8String:threadGuid];
         if (replyGuid) msg[@"reply_to_guid"] = [NSString stringWithUTF8String:replyGuid];
         if (emoji) msg[@"associated_emoji"] = [NSString stringWithUTF8String:emoji];
-        if (handleAddr) msg[@"sender"] = [NSString stringWithUTF8String:handleAddr];
+        if (handleAddr) msg[@"sender"] = resolveContactName([NSString stringWithUTF8String:handleAddr]);
 
         [messages addObject:msg];
     }
@@ -685,15 +724,16 @@ void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
         }
         printf("\n");
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg context — show messages around a specific message in its conversation
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
+int cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
                    const char *direction) {
-    if (!openMessagesDB()) return;
+    if (!openMessagesDB()) return 1;
 
     if (!context) context = 10;
 
@@ -705,7 +745,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
         // Partial GUID — prefix match
         lookupSql =
             "SELECT m.ROWID, m.date, c.guid as chat_guid, c.chat_identifier, "
-            "c.display_name, c.service_name "
+            "c.display_name, c.service_name, c.ROWID as chat_rowid, c.style as chat_style "
             "FROM message m "
             "JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
             "JOIN chat c ON c.ROWID = cmj.chat_id "
@@ -713,7 +753,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
     } else {
         lookupSql =
             "SELECT m.ROWID, m.date, c.guid as chat_guid, c.chat_identifier, "
-            "c.display_name, c.service_name "
+            "c.display_name, c.service_name, c.ROWID as chat_rowid, c.style as chat_style "
             "FROM message m "
             "JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
             "JOIN chat c ON c.ROWID = cmj.chat_id "
@@ -723,7 +763,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, lookupSql, -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
     if ([guidStr length] < 36) {
         NSString *pattern = [NSString stringWithFormat:@"%@%%", guidStr];
@@ -735,7 +775,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
     if (sqlite3_step(stmt) != SQLITE_ROW) {
         fprintf(stderr, "Message not found: %s\n", msgGuid);
         sqlite3_finalize(stmt);
-        return;
+        return 1;
     }
 
     int64_t targetRowid = sqlite3_column_int64(stmt, 0);
@@ -744,9 +784,11 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
         (const char *)sqlite3_column_text(stmt, 2)];
     const char *_chatIdent = (const char *)sqlite3_column_text(stmt, 3);
     const char *_displayName = (const char *)sqlite3_column_text(stmt, 4);
-    NSString *chatName = (_displayName && strlen(_displayName) > 0) ?
-        [NSString stringWithUTF8String:_displayName] :
-        (_chatIdent ? [NSString stringWithUTF8String:_chatIdent] : chatGuid);
+    const char *_svc = (const char *)sqlite3_column_text(stmt, 5);
+    int64_t _chatRowId = sqlite3_column_int64(stmt, 6);
+    int _style = sqlite3_column_int(stmt, 7);
+    NSString *chatName = chatDisplayName([chatGuid UTF8String], _chatIdent, _displayName,
+                                         _svc, _chatRowId, _style);
     sqlite3_finalize(stmt);
 
     // 2. Build query based on direction
@@ -758,7 +800,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
     if (direction && strcmp(direction, "before") == 0) {
         // Only older messages
         sql = [NSString stringWithFormat:
-            @"SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+            @"SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
             @"m.cache_has_attachments, m.associated_message_type, "
             @"m.date_edited, m.date_retracted, m.item_type, "
             @"m.group_title, m.associated_message_emoji, "
@@ -773,7 +815,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
     } else if (direction && strcmp(direction, "after") == 0) {
         // Only newer messages
         sql = [NSString stringWithFormat:
-            @"SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+            @"SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
             @"m.cache_has_attachments, m.associated_message_type, "
             @"m.date_edited, m.date_retracted, m.item_type, "
             @"m.group_title, m.associated_message_emoji, "
@@ -789,7 +831,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
         // Both directions — union of before + target + after
         sql = [NSString stringWithFormat:
             @"SELECT * FROM ("
-            @"  SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+            @"  SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
             @"  m.cache_has_attachments, m.associated_message_type, "
             @"  m.date_edited, m.date_retracted, m.item_type, "
             @"  m.group_title, m.associated_message_emoji, "
@@ -803,7 +845,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
             @") "
             @"UNION ALL "
             @"SELECT * FROM ("
-            @"  SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+            @"  SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
             @"  m.cache_has_attachments, m.associated_message_type, "
             @"  m.date_edited, m.date_retracted, m.item_type, "
             @"  m.group_title, m.associated_message_emoji, "
@@ -821,7 +863,7 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
 
     if (sqlite3_prepare_v2(g_msgDB, [sql UTF8String], -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     // Bind chat_guid — once for single-direction, twice for both
@@ -949,32 +991,34 @@ void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
                    [last[@"guid"] UTF8String]);
         }
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg search — search messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
+int cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
                   BOOL sortAsc, BOOL fzfOutput) {
-    if (!openMessagesDB()) return;
+    if (!openMessagesDB()) return 1;
 
     NSString *sql = [NSString stringWithFormat:
-        @"SELECT m.ROWID, m.guid, m.text, m.date, m.is_from_me, "
+        @"SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, "
         @"m.cache_has_attachments, h.id as handle_address, c.guid as chat_guid, "
-        @"c.chat_identifier, c.display_name, c.service_name "
+        @"c.chat_identifier, c.display_name, c.service_name, "
+        @"c.ROWID as chat_rowid, c.style as chat_style "
         @"FROM message m "
         @"JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
         @"JOIN chat c ON c.ROWID = cmj.chat_id "
         @"LEFT JOIN handle h ON h.ROWID = m.handle_id "
-        @"WHERE m.text LIKE ? "
+        @"WHERE msgtext(m.text, m.attributedBody) LIKE ? "
         @"ORDER BY m.date %@ "
         @"LIMIT ?", sortAsc ? @"ASC" : @"DESC"];
 
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, [sql UTF8String], -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     NSString *pattern = [NSString stringWithFormat:@"%%%@%%", query];
@@ -992,15 +1036,18 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
             int isFromMe = sqlite3_column_int(stmt, 4);
             int hasAttach = sqlite3_column_int(stmt, 5);
             const char *handle = (const char *)sqlite3_column_text(stmt, 6);
+            const char *chatGuid = (const char *)sqlite3_column_text(stmt, 7);
             const char *chatIdent = (const char *)sqlite3_column_text(stmt, 8);
             const char *displayName = (const char *)sqlite3_column_text(stmt, 9);
+            const char *svcName = (const char *)sqlite3_column_text(stmt, 10);
+            int64_t chatRowId = sqlite3_column_int64(stmt, 11);
+            int chatStyle = sqlite3_column_int(stmt, 12);
 
             NSDate *d = dateFromChatDB(date);
             NSString *sender = isFromMe ? @"You" :
-                (handle ? [NSString stringWithUTF8String:handle] : @"?");
-            NSString *chatName = (displayName && strlen(displayName) > 0) ?
-                [NSString stringWithUTF8String:displayName] :
-                (chatIdent ? [NSString stringWithUTF8String:chatIdent] : @"?");
+                (handle ? resolveContactName([NSString stringWithUTF8String:handle]) : @"?");
+            NSString *chatName = chatDisplayName(chatGuid, chatIdent, displayName,
+                                                 svcName, chatRowId, chatStyle);
             NSString *msgText = displayMsgText(text ?
                 [NSString stringWithUTF8String:text] : nil, hasAttach, rowid);
             if (msgText.length == 0) msgText = @"(no text)";
@@ -1016,7 +1063,7 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
                    [msgText UTF8String]);
         }
         sqlite3_finalize(stmt);
-        return;
+        return 0;
     }
 
     if (jsonOutput) {
@@ -1034,10 +1081,17 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
             const char *chatGuid = (const char *)sqlite3_column_text(stmt, 7);
             const char *chatIdent = (const char *)sqlite3_column_text(stmt, 8);
             const char *displayName = (const char *)sqlite3_column_text(stmt, 9);
+            const char *svcName = (const char *)sqlite3_column_text(stmt, 10);
+            int64_t chatRowId = sqlite3_column_int64(stmt, 11);
+            int chatStyle = sqlite3_column_int(stmt, 12);
 
             NSDate *d = dateFromChatDB(date);
             NSString *msgText = displayMsgText(text ?
                 [NSString stringWithUTF8String:text] : nil, hasAttach, rowid);
+            NSString *senderName = isFromMe ? @"Me" :
+                (handle ? resolveContactName([NSString stringWithUTF8String:handle]) : @"?");
+            NSString *chatNameStr = chatDisplayName(chatGuid, chatIdent, displayName,
+                                                    svcName, chatRowId, chatStyle);
 
             printf("  {\n");
             printf("    \"guid\": \"%s\",\n", guid ?: "");
@@ -1047,11 +1101,10 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
                    d ? [isoDateString(d) UTF8String] : "");
             printf("    \"is_from_me\": %s,\n", isFromMe ? "true" : "false");
             printf("    \"sender\": \"%s\",\n",
-                   isFromMe ? "Me" : (handle ?: "?"));
+                   [jsonEscapeString(senderName) UTF8String]);
             printf("    \"chat_guid\": \"%s\",\n", chatGuid ?: "");
             printf("    \"chat_name\": \"%s\"\n",
-                   displayName && strlen(displayName) > 0 ? displayName :
-                   (chatIdent ?: ""));
+                   [jsonEscapeString(chatNameStr) UTF8String]);
             printf("  }");
             idx++;
         }
@@ -1066,15 +1119,18 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
             int isFromMe = sqlite3_column_int(stmt, 4);
             int hasAttach = sqlite3_column_int(stmt, 5);
             const char *handle = (const char *)sqlite3_column_text(stmt, 6);
+            const char *chatGuid = (const char *)sqlite3_column_text(stmt, 7);
             const char *chatIdent = (const char *)sqlite3_column_text(stmt, 8);
             const char *displayName = (const char *)sqlite3_column_text(stmt, 9);
+            const char *svcName = (const char *)sqlite3_column_text(stmt, 10);
+            int64_t chatRowId = sqlite3_column_int64(stmt, 11);
+            int chatStyle = sqlite3_column_int(stmt, 12);
 
             NSDate *d = dateFromChatDB(date);
             NSString *sender = isFromMe ? @"You" :
-                (handle ? [NSString stringWithUTF8String:handle] : @"?");
-            NSString *chatName = (displayName && strlen(displayName) > 0) ?
-                [NSString stringWithUTF8String:displayName] :
-                (chatIdent ? [NSString stringWithUTF8String:chatIdent] : @"?");
+                (handle ? resolveContactName([NSString stringWithUTF8String:handle]) : @"?");
+            NSString *chatName = chatDisplayName(chatGuid, chatIdent, displayName,
+                                                 svcName, chatRowId, chatStyle);
             NSString *msgText = displayMsgText(text ?
                 [NSString stringWithUTF8String:text] : nil, hasAttach, rowid);
             if (msgText.length == 0) msgText = @"(no text)";
@@ -1099,21 +1155,22 @@ void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
     }
 
     sqlite3_finalize(stmt);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg count — message statistics
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgCount(const char *chatRef, BOOL jsonOutput) {
-    if (!openMessagesDB()) return;
+int cmdMsgCount(const char *chatRef, BOOL jsonOutput) {
+    if (!openMessagesDB()) return 1;
 
     if (chatRef) {
         // Count for a specific chat
         NSString *chatGUID = resolveChatGUID(chatRef);
         if (!chatGUID) {
             fprintf(stderr, "Chat not found: %s\n", chatRef);
-            return;
+            return 1;
         }
 
         const char *sql =
@@ -1133,7 +1190,7 @@ void cmdMsgCount(const char *chatRef, BOOL jsonOutput) {
         sqlite3_stmt *stmt;
         if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
             fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-            return;
+            return 1;
         }
         sqlite3_bind_text(stmt, 1, [chatGUID UTF8String], -1, SQLITE_STATIC);
 
@@ -1175,7 +1232,7 @@ void cmdMsgCount(const char *chatRef, BOOL jsonOutput) {
         sqlite3_stmt *stmt;
         if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
             fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-            return;
+            return 1;
         }
 
         if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1213,14 +1270,15 @@ void cmdMsgCount(const char *chatRef, BOOL jsonOutput) {
         }
         sqlite3_finalize(stmt);
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg contacts — list handles/contacts
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
-    if (!openMessagesDB()) return;
+int cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
+    if (!openMessagesDB()) return 1;
 
     NSMutableString *sql = [NSMutableString stringWithString:
         @"SELECT h.ROWID, h.id, h.service, h.country, "
@@ -1246,7 +1304,7 @@ void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, [sql UTF8String], -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     if (jsonOutput) {
@@ -1263,9 +1321,12 @@ void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
 
             NSDate *d = dateFromChatDB(lastDate);
 
+            NSString *addrStr = addr ? [NSString stringWithUTF8String:addr] : @"";
+            NSString *resolvedName = resolveContactName(addrStr);
             printf("  {\n");
             printf("    \"id\": %lld,\n", rowid);
             printf("    \"address\": \"%s\",\n", addr ?: "");
+            printf("    \"name\": \"%s\",\n", [jsonEscapeString(resolvedName) UTF8String]);
             printf("    \"service\": \"%s\",\n", svc ?: "");
             printf("    \"country\": \"%s\",\n", country ?: "");
             printf("    \"message_count\": %d,\n", msgCount);
@@ -1276,9 +1337,9 @@ void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
         }
         printf("\n]\n");
     } else {
-        printf("%-4s  %-7s  %-30s  %-6s  %s\n",
-               "#", "Service", "Address", "Msgs", "Last Active");
-        printf("────  ───────  ──────────────────────────────  ──────  ────────────\n");
+        printf("%-4s  %-7s  %-25s  %-30s  %-6s  %s\n",
+               "#", "Service", "Name", "Address", "Msgs", "Last Active");
+        printf("────  ───────  ─────────────────────────  ──────────────────────────────  ──────  ────────────\n");
 
         int idx = 0;
         while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1288,11 +1349,14 @@ void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
             int64_t lastDate = sqlite3_column_int64(stmt, 5);
 
             NSDate *d = dateFromChatDB(lastDate);
+            NSString *addrStr = addr ? [NSString stringWithUTF8String:addr] : @"?";
+            NSString *resolvedName = resolveContactName(addrStr);
 
-            printf("%-4d  %-7s  %-30s  %-6d  %s\n",
+            printf("%-4d  %-7s  %-25s  %-30s  %-6d  %s\n",
                    idx + 1,
                    svc ?: "?",
-                   addr ?: "?",
+                   [truncStr(resolvedName, 25) UTF8String],
+                   [truncStr(addrStr, 30) UTF8String],
                    msgCount,
                    [formatMsgDateShort(d) UTF8String]);
             idx++;
@@ -1301,19 +1365,20 @@ void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service) {
     }
 
     sqlite3_finalize(stmt);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg info — chat details
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
-    if (!openMessagesDB()) return;
+int cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
+    if (!openMessagesDB()) return 1;
 
     NSString *chatGUID = resolveChatGUID(chatRef);
     if (!chatGUID) {
         fprintf(stderr, "Chat not found: %s\n", chatRef);
-        return;
+        return 1;
     }
 
     // Get chat details
@@ -1335,14 +1400,14 @@ void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
     sqlite3_bind_text(stmt, 1, [chatGUID UTF8String], -1, SQLITE_STATIC);
 
     if (sqlite3_step(stmt) != SQLITE_ROW) {
         fprintf(stderr, "Chat not found: %s\n", chatRef);
         sqlite3_finalize(stmt);
-        return;
+        return 1;
     }
 
     int64_t rowid = sqlite3_column_int64(stmt, 0);
@@ -1380,8 +1445,10 @@ void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
             const char *addr = (const char *)sqlite3_column_text(stmt, 0);
             const char *psvc = (const char *)sqlite3_column_text(stmt, 1);
             if (addr) {
+                NSString *addrStr = [NSString stringWithUTF8String:addr];
                 [participants addObject:@{
-                    @"address": [NSString stringWithUTF8String:addr],
+                    @"address": addrStr,
+                    @"name": resolveContactName(addrStr),
                     @"service": psvc ? [NSString stringWithUTF8String:psvc] : @""
                 }];
             }
@@ -1389,8 +1456,11 @@ void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
         sqlite3_finalize(stmt);
     }
 
-    NSString *name = displayNameStr.length > 0 ? displayNameStr :
-                     (chatIdentStr.length > 0 ? chatIdentStr : guidStr);
+    NSString *name = chatDisplayName([guidStr UTF8String],
+                                     [chatIdentStr UTF8String],
+                                     [displayNameStr UTF8String],
+                                     [svcStr UTF8String],
+                                     rowid, style);
 
     if (jsonOutput) {
         printf("{\n");
@@ -1410,8 +1480,9 @@ void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
         printf("  \"participants\": [\n");
         for (NSUInteger i = 0; i < participants.count; i++) {
             NSDictionary *p = participants[i];
-            printf("    {\"address\": \"%s\", \"service\": \"%s\"}%s\n",
+            printf("    {\"address\": \"%s\", \"name\": \"%s\", \"service\": \"%s\"}%s\n",
                    [jsonEscapeString(p[@"address"]) UTF8String],
+                   [jsonEscapeString(p[@"name"]) UTF8String],
                    [p[@"service"] UTF8String],
                    (i < participants.count - 1) ? "," : "");
         }
@@ -1431,24 +1502,33 @@ void cmdMsgInfo(const char *chatRef, BOOL jsonOutput) {
                last ? [formatMsgDate(last) UTF8String] : "N/A");
         printf("  Participants:      %lu\n", (unsigned long)participants.count);
         for (NSDictionary *p in participants) {
-            printf("    - %s (%s)\n",
-                   [p[@"address"] UTF8String],
-                   [p[@"service"] UTF8String]);
+            NSString *pname = p[@"name"];
+            BOOL resolved = ![pname isEqualToString:p[@"address"]];
+            if (resolved)
+                printf("    - %s <%s> (%s)\n",
+                       [pname UTF8String],
+                       [p[@"address"] UTF8String],
+                       [p[@"service"] UTF8String]);
+            else
+                printf("    - %s (%s)\n",
+                       [p[@"address"] UTF8String],
+                       [p[@"service"] UTF8String]);
         }
     }
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg attachments — list attachments in a chat
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput) {
-    if (!openMessagesDB()) return;
+int cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput) {
+    if (!openMessagesDB()) return 1;
 
     NSString *chatGUID = resolveChatGUID(chatRef);
     if (!chatGUID) {
         fprintf(stderr, "Chat not found: %s\n", chatRef);
-        return;
+        return 1;
     }
 
     const char *sql =
@@ -1466,7 +1546,7 @@ void cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput) {
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
     sqlite3_bind_text(stmt, 1, [chatGUID UTF8String], -1, SQLITE_STATIC);
     sqlite3_bind_int(stmt, 2, limit > 0 ? (int)limit : 50);
@@ -1546,10 +1626,11 @@ void cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput) {
     }
 
     sqlite3_finalize(stmt);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// msg send — send a text message via AppleScript
+// AppleScript helper (group chats)
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Escape a string for use inside an AppleScript double-quoted literal.
@@ -1561,142 +1642,7 @@ static NSString *asEscape(NSString *s) {
     return [e stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
 }
 
-int cmdMsgSend(const char *recipient, NSString *text, NSString *service) {
-    if (!text || [text length] == 0) {
-        fprintf(stderr, "No message text provided.\n");
-        return 1;
-    }
-
-    NSString *addr = [NSString stringWithUTF8String:recipient];
-    NSString *svc = service ?: @"iMessage";
-
-    NSString *escaped = asEscape(text);
-
-    NSString *script = [NSString stringWithFormat:
-        @"tell application \"Messages\"\n"
-        @"  set targetService to 1st account whose service type = %@\n"
-        @"  set targetBuddy to participant \"%@\" of targetService\n"
-        @"  send \"%@\" to targetBuddy\n"
-        @"end tell",
-        [svc isEqualToString:@"SMS"] ? @"SMS" : @"iMessage",
-        asEscape(addr), escaped];
-
-    NSString *errMsg = nil;
-    runAppleScript(script, &errMsg);
-
-    if (errMsg) {
-        fprintf(stderr, "Send failed: %s\n", [errMsg UTF8String]);
-        return 1;
-    }
-
-    printf("✓ Sent to %s via %s\n", recipient, [svc UTF8String]);
-    return 0;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg attach — send an attachment via AppleScript
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgAttach(const char *recipient, NSString *filePath, NSString *service) {
-    NSString *addr = [NSString stringWithUTF8String:recipient];
-    NSString *svc = service ?: @"iMessage";
-
-    // Verify file exists
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:filePath]) {
-        fprintf(stderr, "File not found: %s\n", [filePath UTF8String]);
-        return 1;
-    }
-
-    // Convert to POSIX path for AppleScript
-    NSString *script = [NSString stringWithFormat:
-        @"tell application \"Messages\"\n"
-        @"  set targetService to 1st account whose service type = %@\n"
-        @"  set targetBuddy to participant \"%@\" of targetService\n"
-        @"  set theFile to POSIX file \"%@\"\n"
-        @"  send theFile to targetBuddy\n"
-        @"end tell",
-        [svc isEqualToString:@"SMS"] ? @"SMS" : @"iMessage",
-        asEscape(addr), asEscape(filePath)];
-
-    NSString *errMsg = nil;
-    runAppleScript(script, &errMsg);
-
-    if (errMsg) {
-        fprintf(stderr, "Send failed: %s\n", [errMsg UTF8String]);
-        return 1;
-    }
-
-    printf("✓ Sent %s to %s via %s\n",
-           [[filePath lastPathComponent] UTF8String],
-           recipient, [svc UTF8String]);
-    return 0;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg react — send a tapback reaction
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgReact(const char *chatRef, int messageIdx, const char *reaction) {
-    // Tapback via AppleScript is not directly supported.
-    // This would require the Private API helper.
-    // For now we can use GUI scripting as a fallback.
-    fprintf(stderr, "Tapback reactions require the Private API.\n"
-                    "This feature is not yet implemented via AppleScript.\n");
-    return 1;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg read / unread — mark chat as read or unread
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgRead(const char *chatRef) {
-    fprintf(stderr, "Mark-as-read requires the Private API.\n"
-                    "This feature is not yet implemented via AppleScript.\n");
-    return 1;
-}
-
-int cmdMsgUnread(const char *chatRef) {
-    fprintf(stderr, "Mark-as-unread requires the Private API.\n"
-                    "This feature is not yet implemented via AppleScript.\n");
-    return 1;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg delete — delete a chat or message
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgDelete(const char *chatRef) {
-    fprintf(stderr, "Deleting chats/messages requires the Private API.\n"
-                    "This feature is not yet implemented.\n");
-    return 1;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg typing — send typing indicator
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgTyping(const char *chatRef) {
-    fprintf(stderr, "Typing indicators require the Private API.\n"
-                    "This feature is not yet implemented.\n");
-    return 1;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// msg edit / unsend
-// ─────────────────────────────────────────────────────────────────────────────
-
-int cmdMsgEdit(const char *msgGuid, NSString *newText) {
-    fprintf(stderr, "Editing messages requires the Private API.\n"
-                    "This feature is not yet implemented.\n");
-    return 1;
-}
-
-int cmdMsgUnsend(const char *msgGuid) {
-    fprintf(stderr, "Unsending messages requires the Private API.\n"
-                    "This feature is not yet implemented.\n");
-    return 1;
-}
+// Sending, tapbacks, edit, unsend, typing, read/unread and delete are in msgapi.m.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // msg group — group chat operations
@@ -1769,11 +1715,11 @@ int cmdMsgGroupLeave(const char *chatRef) {
 // msg schedule — scheduled messages
 // ─────────────────────────────────────────────────────────────────────────────
 
-void cmdMsgScheduleList(BOOL jsonOutput) {
-    if (!openMessagesDB()) return;
+int cmdMsgScheduleList(BOOL jsonOutput) {
+    if (!openMessagesDB()) return 1;
 
     const char *sql =
-        "SELECT m.ROWID, m.guid, m.text, m.date, m.handle_id, "
+        "SELECT m.ROWID, m.guid, msgtext(m.text, m.attributedBody) AS text, m.date, m.handle_id, "
         "h.id as handle_address, m.service "
         "FROM message m "
         "LEFT JOIN handle h ON h.ROWID = m.handle_id "
@@ -1783,7 +1729,7 @@ void cmdMsgScheduleList(BOOL jsonOutput) {
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
-        return;
+        return 1;
     }
 
     if (jsonOutput) {
@@ -1833,6 +1779,7 @@ void cmdMsgScheduleList(BOOL jsonOutput) {
     }
 
     sqlite3_finalize(stmt);
+    return 0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1843,20 +1790,24 @@ int cmdMsgCheck(const char *address) {
     if (!openMessagesDB()) return 1;
 
     // Check if address exists in handles
+    // The history stores numbers as +13175550100; accept any common spelling.
+    NSString *asTyped = [NSString stringWithUTF8String:address];
+    NSString *normalized = ciderNormalizeHandle(asTyped) ?: asTyped;
     const char *sql =
-        "SELECT id, service FROM handle WHERE id = ? ORDER BY ROWID DESC";
+        "SELECT id, service FROM handle WHERE id = ? OR id = ? ORDER BY ROWID DESC";
 
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(g_msgDB, sql, -1, &stmt, NULL) != SQLITE_OK) {
         fprintf(stderr, "Query failed: %s\n", sqlite3_errmsg(g_msgDB));
         return 1;
     }
-    sqlite3_bind_text(stmt, 1, address, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 1, [asTyped UTF8String], -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, [normalized UTF8String], -1, SQLITE_TRANSIENT);
 
     BOOL found = NO;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const char *svc = (const char *)sqlite3_column_text(stmt, 1);
-        printf("  %s: %s ✓\n", address, svc ?: "?");
+        printf("  %s: %s ✓\n", [normalized UTF8String], svc ?: "?");
         found = YES;
     }
     sqlite3_finalize(stmt);
@@ -1884,13 +1835,13 @@ int cmdMsgExport(const char *chatRef, NSString *outputPath, NSString *format) {
 
     // Get all messages
     const char *sql =
-        "SELECT m.ROWID, m.text, m.date, m.is_from_me, h.id as handle_address, "
+        "SELECT m.ROWID, msgtext(m.text, m.attributedBody) AS text, m.date, m.is_from_me, h.id as handle_address, "
         "m.cache_has_attachments "
         "FROM message m "
         "JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
         "JOIN chat c ON c.ROWID = cmj.chat_id "
         "LEFT JOIN handle h ON h.ROWID = m.handle_id "
-        "WHERE c.guid = ? AND m.text IS NOT NULL "
+        "WHERE c.guid = ? AND msgtext(m.text, m.attributedBody) IS NOT NULL "
         "ORDER BY m.date ASC";
 
     sqlite3_stmt *stmt;
@@ -1949,34 +1900,48 @@ void printMsgHelp(void) {
     printf(
 "cider msg v" VERSION " — iMessage CLI\n"
 "\n"
-"SUBCOMMANDS:\n"
-"  list          List conversations\n"
-"  show <chat>   View messages in a conversation\n"
-"  context <guid> Show messages around a specific message\n"
-"  search        Search all messages\n"
-"  send          Send a text message\n"
-"  attach        Send a file attachment\n"
-"  info <chat>   Show chat details & participants\n"
-"  count         Message statistics\n"
-"  contacts      List known contacts/handles\n"
-"  attachments   List attachments in a chat\n"
-"  export <chat> Export conversation to file\n"
-"  schedule      List scheduled messages\n"
-"  check <addr>  Check if address is in message history\n"
-"  react         Send a tapback reaction (requires Private API)\n"
-"  read          Mark chat as read (requires Private API)\n"
-"  unread        Mark chat as unread (requires Private API)\n"
-"  delete        Delete a chat (requires Private API)\n"
-"  typing        Send typing indicator (requires Private API)\n"
-"  edit          Edit a message (requires Private API)\n"
-"  unsend        Unsend a message (requires Private API)\n"
-"  group         Group chat operations\n"
+"READ:\n"
+"  list                 List conversations\n"
+"  show <chat>          View messages in a conversation\n"
+"  search <text>        Search all messages\n"
+"  context <msg-id>     Show messages around one message\n"
+"  info <chat>          Chat details & participants\n"
+"  count [chat]         Message statistics\n"
+"  contacts             Numbers and emails in your message history\n"
+"  attachments <chat>   List attachments in a chat\n"
+"  export <chat>        Export a conversation to a file\n"
+"  schedule             List scheduled messages\n"
+"  check <address>      Check if an address is in your history\n"
+"  lookup <name>        Show the numbers a contact name could mean\n"
 "\n"
-"CHAT REFERENCE:\n"
-"  <N>           Chat index from 'cider msg list'\n"
-"  +1234567890   Phone number\n"
-"  user@email    Email address\n"
-"  iMessage;-;.. Full chat GUID\n"
+"SEND:\n"
+"  send <who> <text>    Send a message\n"
+"  attach <who> <file>  Send a file\n"
+"  group new <who> ...  Start a group chat\n"
+"\n"
+"CHANGE:\n"
+"  react <chat> <msg> <reaction>   Add a tapback (--remove takes it back)\n"
+"  edit <msg-id> <text>            Edit a message you sent\n"
+"  unsend <msg-id>                 Unsend a message you sent\n"
+"  read <chat>, unread <chat>      Mark a conversation read or unread\n"
+"  typing <chat>                   Show the typing indicator\n"
+"  delete --message <msg-id>       Delete one message\n"
+"  delete <chat>                   Delete a whole conversation (asks first)\n"
+"  helper [status|start|stop]      cider's helper inside Messages\n"
+"\n"
+"NOT BUILT YET:\n"
+"  group rename, group add, group remove, group leave\n"
+"\n"
+"WHO / CHAT:\n"
+"  317-555-0100         Phone number, in any common spelling\n"
+"  user@example.com     Email address\n"
+"  \"Ann Lee\"            Contact name (cider never guesses between people)\n"
+"  <N>                  Chat number from 'cider msg list'\n"
+"  iMessage;-;+1...     Full chat id\n"
+"\n"
+"Sending and everything under CHANGE go through a small helper that cider\n"
+"loads into Messages. It loads itself the first time it is needed (Messages\n"
+"restarts once) and needs System Integrity Protection to be off.\n"
 "\n"
 "Run 'cider msg <subcommand> --help' for details.\n"
     );
@@ -2047,21 +2012,6 @@ void printMsgSubcommandHelp(const char *sub) {
 "    cider msg search \"dinner tonight\"\n"
 "    cider msg search \"flight\" --limit 20 --json\n"
         );
-    } else if (strcmp(sub, "send") == 0) {
-        printf(
-"cider msg send <recipient> <message>\n"
-"\n"
-"  Send a text message via Messages.app.\n"
-"\n"
-"  <recipient>    Phone number or email\n"
-"  <message>      Text to send (or pipe via stdin)\n"
-"  --service S    Service (iMessage or SMS, default iMessage)\n"
-"\n"
-"  Examples:\n"
-"    cider msg send +1234567890 \"Hey, what's up?\"\n"
-"    echo \"Hello\" | cider msg send +1234567890\n"
-"    cider msg send user@email.com \"Meeting at 3\" --service iMessage\n"
-        );
     } else if (strcmp(sub, "info") == 0) {
         printf(
 "cider msg info <chat>\n"
@@ -2097,17 +2047,6 @@ void printMsgSubcommandHelp(const char *sub) {
 "  --service S    Filter by service\n"
 "  --json         JSON output\n"
         );
-    } else if (strcmp(sub, "attach") == 0) {
-        printf(
-"cider msg attach <recipient> <file>\n"
-"\n"
-"  Send a file attachment via Messages.app.\n"
-"\n"
-"  --service S    Service (iMessage or SMS)\n"
-"\n"
-"  Examples:\n"
-"    cider msg attach +1234567890 ~/photo.jpg\n"
-        );
     } else if (strcmp(sub, "export") == 0) {
         printf(
 "cider msg export <chat> [options]\n"
@@ -2137,6 +2076,116 @@ void printMsgSubcommandHelp(const char *sub) {
 "\n"
 "  Examples:\n"
 "    cider msg group new +1234567890 +0987654321 --message \"Hey all!\"\n"
+        );
+    } else if (strcmp(sub, "send") == 0) {
+        printf(
+"cider msg send <who> <message> [options]\n"
+"  Send a text message.\n"
+"  <who>          Phone number, email, or contact name (quote names with spaces)\n"
+"  <message>      Text to send (or pipe it on stdin)\n"
+"  --service S    iMessage (default) or SMS\n"
+"  --pick N       When a name matches several numbers, use number N from the list\n"
+"  --dry-run      Show who it would go to, send nothing\n"
+"  --json         JSON output (includes the new message's id)\n"
+"\n"
+"  If a name matches more than one person, nothing is sent: cider lists the\n"
+"  matches and you choose with --pick or by using the number.\n"
+"  Examples:\n"
+"    cider msg send 317-555-0100 \"Hey, what's up?\"\n"
+"    cider msg send \"Ann Lee\" \"Running late\"\n"
+"    cider msg send \"Ann Lee\" \"Running late\" --pick 2\n"
+"    echo \"Hello\" | cider msg send +13175550100\n"
+        );
+    } else if (strcmp(sub, "attach") == 0) {
+        printf(
+"cider msg attach <who> <file> [options]\n"
+"  Send a file. <who> and the options are the same as for 'send'.\n"
+"  Examples:\n"
+"    cider msg attach 317-555-0100 ~/photo.jpg\n"
+"    cider msg attach \"Ann Lee\" report.pdf --dry-run\n"
+        );
+    } else if (strcmp(sub, "lookup") == 0) {
+        printf(
+"cider msg lookup <name or number> [--json]\n"
+"  Show every phone number and email a contact name could mean, numbered\n"
+"  the way --pick counts them, with when you last messaged each.\n"
+"  Given a number or email instead, shows whose it is.\n"
+        );
+    } else if (strcmp(sub, "react") == 0) {
+        printf(
+"cider msg react <chat> <message> <reaction> [--remove]\n"
+"  Add a tapback to a message, or take it back with --remove.\n"
+"  <message>      A message id, or N for the Nth most recent message (1 = newest)\n"
+"  <reaction>     love, like, dislike, laugh, emphasize, question\n"
+"  Examples:\n"
+"    cider msg react 317-555-0100 1 love\n"
+"    cider msg react 317-555-0100 1 love --remove\n"
+        );
+    } else if (strcmp(sub, "edit") == 0) {
+        printf(
+"cider msg edit <message-id> <new text>\n"
+"  Edit a message you sent. Messages allows this for 15 minutes after\n"
+"  sending, up to five times. Get ids from 'cider msg show <chat> --json'.\n"
+        );
+    } else if (strcmp(sub, "unsend") == 0) {
+        printf(
+"cider msg unsend <message-id>\n"
+"  Unsend a message you sent. Messages allows this for 2 minutes after sending.\n"
+        );
+    } else if (strcmp(sub, "read") == 0 || strcmp(sub, "unread") == 0) {
+        printf(
+"cider msg read <chat>\n"
+"cider msg unread <chat>\n"
+"  Mark a conversation read or unread. Unread only works when the last\n"
+"  message in the conversation came from the other person.\n"
+        );
+    } else if (strcmp(sub, "typing") == 0) {
+        printf(
+"cider msg typing <chat> [--seconds N] [--stop]\n"
+"  Show the typing indicator to the other person for N seconds (default 5,\n"
+"  at most 60), then stop. --stop only turns it off.\n"
+        );
+    } else if (strcmp(sub, "delete") == 0) {
+        printf(
+"cider msg delete --message <message-id>\n"
+"cider msg delete <chat> [--yes]\n"
+"  Delete one message, or a whole conversation. Deleting a conversation asks\n"
+"  for confirmation unless --yes is given. Deleted items stay in Messages'\n"
+"  Recently Deleted for 30 days.\n"
+        );
+    } else if (strcmp(sub, "helper") == 0) {
+        printf(
+"cider msg helper [status|start|stop|path]\n"
+"  cider's helper is a small library loaded into Messages.app so that send,\n"
+"  react, edit, unsend, typing, read/unread and delete can use the same\n"
+"  internal calls the app itself uses. It never touches the screen.\n"
+"    status   Is it loaded?\n"
+"    start    Restart Messages with the helper loaded\n"
+"    stop     Restart Messages without it\n"
+"    path     Where the helper library is\n"
+"  Needs System Integrity Protection off. Set CIDER_MSG_NO_RESTART=1 to stop\n"
+"  cider from restarting Messages by itself.\n"
+        );
+    } else if (strcmp(sub, "attachments") == 0) {
+        printf(
+"cider msg attachments <chat> [--limit N] [--json]\n"
+"  List the files sent and received in a conversation, newest first:\n"
+"  name, type, size, date and where the file is on disk.\n"
+"    cider msg attachments \"Ann Lee\" --limit 10\n"
+        );
+    } else if (strcmp(sub, "schedule") == 0) {
+        printf(
+"cider msg schedule [--json]\n"
+"  List messages that are scheduled to send later (Send Later in Messages).\n"
+"  Read only: cider does not create or cancel scheduled messages.\n"
+        );
+    } else if (strcmp(sub, "check") == 0) {
+        printf(
+"cider msg check <number or email>\n"
+"  Says whether you have message history with an address, and over which\n"
+"  service (iMessage, SMS). Exits 1 when there is none. It reads your own\n"
+"  history only; it does not ask Apple whether the address has iMessage.\n"
+"    cider msg check 555-010-0100\n"
         );
     } else {
         printf("No detailed help for '%s'. Run 'cider msg --help'.\n", sub);

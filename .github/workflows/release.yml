@@ -17,15 +17,21 @@ jobs:
       # Build through the Makefile so the release always compiles the same
       # sources and flags as a local build.
       - name: Build (Apple Silicon)
-        run: make CC="clang -arch arm64 -O2" TARGET=cider-arm64
+        run: make CC="clang -arch arm64 -O2" TARGET=cider-arm64 HELPER=helper-arm64.dylib
 
       - name: Build (Intel)
-        run: make CC="clang -arch x86_64 -O2" TARGET=cider-x86_64
+        run: make CC="clang -arch x86_64 -O2" TARGET=cider-x86_64 HELPER=helper-x86_64.dylib
 
-      - name: Create Universal Binary
+      # Messages.app on Apple Silicon is arm64e, and a library loaded into it
+      # has to match, so the helper carries that slice too.
+      - name: Build helper (Apple Silicon, arm64e)
+        run: make CC="clang -arch arm64e -O2" HELPER=helper-arm64e.dylib helper-arm64e.dylib
+
+      - name: Create Universal Binaries
         run: |
           lipo -create cider-arm64 cider-x86_64 -output cider
-          file cider
+          lipo -create helper-arm64.dylib helper-arm64e.dylib helper-x86_64.dylib -output cider-msg-helper.dylib
+          file cider cider-msg-helper.dylib
           ./cider --version || true
 
       - name: Create Release
@@ -35,6 +41,7 @@ jobs:
             cider
             cider-arm64
             cider-x86_64
+            cider-msg-helper.dylib
           body: |
             ## Install
 
@@ -47,6 +54,14 @@ jobs:
             ```bash
             chmod +x cider
             sudo cp cider /usr/local/bin/
+            ```
+
+            Sending and changing messages also needs **`cider-msg-helper.dylib`**
+            (universal) in `/usr/local/lib/cider/`, and System Integrity
+            Protection off. See the README.
+            ```bash
+            sudo mkdir -p /usr/local/lib/cider
+            sudo cp cider-msg-helper.dylib /usr/local/lib/cider/
             ```
 
             Or build from source:

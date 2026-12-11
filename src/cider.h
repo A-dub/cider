@@ -21,8 +21,11 @@
 #include <unistd.h>
 #include <notify.h>
 
-#define VERSION "4.4.0"
+#define VERSION "4.5.0"
 #define ATTACHMENT_MARKER ((unichar)0xFFFC)
+
+// Must match CIDER_HELPER_VERSION in helper/msghelper.m
+#define CIDER_MSG_HELPER_VERSION 7
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global state (defined in core.m)
@@ -197,25 +200,41 @@ NSString *syncDefaultDir(void);
 
 BOOL openMessagesDB(void);
 void closeMessagesDB(void);
+struct sqlite3;
+struct sqlite3 *msgDB(void);                                   // imessage.m
+NSString *msgResolveChatGUID(const char *input, NSString **why); // msgapi.m
+NSArray *msgHelperContacts(BOOL startHelper);                    // msgapi.m
 
-void cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service);
-void cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
+// Contacts (contacts.m)
+BOOL ciderLooksLikeHandle(NSString *s);
+NSString *ciderNormalizeHandle(NSString *raw);
+BOOL ciderHandlesMatch(NSString *a, NSString *b);
+NSArray *ciderContacts(NSString **err);
+NSString *ciderContactNameForHandle(NSString *handle);
+NSArray *ciderContactCandidates(NSString *query, NSString **err);
+
+int  cmdMsgList(NSUInteger limit, BOOL jsonOutput, NSString *service);
+int  cmdMsgShow(const char *chatRef, NSUInteger limit, BOOL jsonOutput,
                 NSString *afterStr, NSString *beforeStr, BOOL sortAsc);
-void cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
+int  cmdMsgContext(const char *msgGuid, NSUInteger context, BOOL jsonOutput,
                    const char *direction);
-void cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
+int  cmdMsgSearch(NSString *query, NSUInteger limit, BOOL jsonOutput,
                   BOOL sortAsc, BOOL fzfOutput);
-void cmdMsgCount(const char *chatRef, BOOL jsonOutput);
-void cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service);
-void cmdMsgInfo(const char *chatRef, BOOL jsonOutput);
-void cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput);
-int  cmdMsgSend(const char *recipient, NSString *text, NSString *service);
-int  cmdMsgAttach(const char *recipient, NSString *filePath, NSString *service);
-int  cmdMsgReact(const char *chatRef, int messageIdx, const char *reaction);
+int  cmdMsgCount(const char *chatRef, BOOL jsonOutput);
+int  cmdMsgContacts(NSUInteger limit, BOOL jsonOutput, NSString *service);
+int  cmdMsgInfo(const char *chatRef, BOOL jsonOutput);
+int  cmdMsgAttachments(const char *chatRef, NSUInteger limit, BOOL jsonOutput);
+int  cmdMsgSend(const char *recipient, NSString *text, NSString *service,
+                NSInteger pick, BOOL dryRun, BOOL jsonOut);
+int  cmdMsgAttach(const char *recipient, NSString *filePath, NSString *service,
+                  NSInteger pick, BOOL dryRun, BOOL jsonOut);
+int  cmdMsgReact(const char *chatRef, const char *messageRef, const char *reaction, BOOL remove);
 int  cmdMsgRead(const char *chatRef);
 int  cmdMsgUnread(const char *chatRef);
-int  cmdMsgDelete(const char *chatRef);
-int  cmdMsgTyping(const char *chatRef);
+int  cmdMsgDelete(const char *chatRef, const char *messageGuid, BOOL assumeYes);
+int  cmdMsgTyping(const char *chatRef, double seconds, BOOL stopOnly);
+int  cmdMsgHelper(const char *action);
+int  cmdMsgLookup(NSString *query, BOOL jsonOut);
 int  cmdMsgEdit(const char *msgGuid, NSString *newText);
 int  cmdMsgUnsend(const char *msgGuid);
 int  cmdMsgGroupNew(int addrCount, char *addresses[], NSString *message,
@@ -224,7 +243,7 @@ int  cmdMsgGroupRename(const char *chatRef, NSString *newName);
 int  cmdMsgGroupAdd(const char *chatRef, const char *address);
 int  cmdMsgGroupRemove(const char *chatRef, const char *address);
 int  cmdMsgGroupLeave(const char *chatRef);
-void cmdMsgScheduleList(BOOL jsonOutput);
+int  cmdMsgScheduleList(BOOL jsonOutput);
 int  cmdMsgCheck(const char *address);
 int  cmdMsgExport(const char *chatRef, NSString *outputPath, NSString *format);
 void printMsgHelp(void);
