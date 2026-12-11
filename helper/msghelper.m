@@ -23,7 +23,7 @@
 #include <dlfcn.h>
 #include <pwd.h>
 
-#define CIDER_HELPER_VERSION 7
+#define CIDER_HELPER_VERSION 8
 
 static NSString *gDir = nil;
 static dispatch_source_t gDirSource = nil;
@@ -311,11 +311,15 @@ static void handleRequest(NSString *reqId, NSDictionary *req) {
     }
 
     if ([action isEqualToString:@"send"] || [action isEqualToString:@"send_file"]) {
-        NSString *address = req[@"address"], *service = req[@"service"] ?: @"iMessage";
-        if (![address isKindOfClass:[NSString class]] || address.length == 0) { respond(reqId, failure(@"no address given")); return; }
+        // To an existing conversation by its id ("chat": how a group is addressed),
+        // or to one address ("address"), whose conversation is started if need be.
+        NSString *address = req[@"address"], *toChat = req[@"chat"], *service = req[@"service"] ?: @"iMessage";
+        BOOL byChat = [toChat isKindOfClass:[NSString class]] && toChat.length > 0;
+        if (!byChat && (![address isKindOfClass:[NSString class]] || address.length == 0)) { respond(reqId, failure(@"no address given")); return; }
         @try {
             NSString *why = nil;
-            id target = chatForAddress(address, service, &why);
+            id target = byChat ? chatForGUID(toChat) : chatForAddress(address, service, &why);
+            if (!target && byChat) { respond(reqId, failure(@"Messages has no conversation %@", toChat)); return; }
             if (!target) { respond(reqId, failure(@"%@", why ?: @"no conversation")); return; }
             if ([action isEqualToString:@"send"]) {
                 NSString *text = req[@"text"];

@@ -391,6 +391,8 @@ cider msg send "Ann Lee" "Hello"           # by contact name
 echo "from a pipe" | cider msg send "Ann Lee"
 cider msg attach "Ann Lee" ~/Documents/file.pdf
 cider msg send "Ann Lee" "Hello" --dry-run # show who it would go to, send nothing
+cider msg send "iMessage;+;chat123456789" "See you at 7"   # an existing group, by chat id
+cider msg send "The Team" "See you at 7"   # ...or by the group's name
 
 # Change
 cider msg react "Ann Lee" 1 love           # 1 = the most recent message
@@ -406,7 +408,10 @@ cider msg delete "Ann Lee"                 # the whole conversation; asks first
 
 Wherever a command takes a person or a conversation you can give a phone
 number in any common spelling, an email address, a contact name, the
-conversation's number from `cider msg list`, or its full chat id. Message ids
+conversation's number from `cider msg list`, or its full chat id. A group is
+named by its chat id (the `guid` in `cider msg list --json`), or by the name it
+was given when exactly one group has that name and no contact matches it;
+`send` and `attach` then post into that existing group. Message ids
 are printed by `send` and by `show --json`. Every command has `--help`, and
 the reading commands and `send`, `attach` and `lookup` take `--json`.
 

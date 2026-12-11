@@ -10,7 +10,8 @@
 #   • Afterwards it checks the message history: nothing may have been sent
 #     outside that one conversation, and no conversation may have gone away.
 #   • Whole-conversation delete is only ever run up to its confirmation
-#     prompt, which is answered "no". Group commands are never run.
+#     prompt, which is answered "no". Group commands are never run, and a
+#     group is only ever named in a --dry-run send.
 #   • Contact-name tests use a made-up address book (CIDER_CONTACTS_FILE).
 #
 # Each effect is verified in the message database, not just by exit code.
@@ -423,6 +424,27 @@ s_send() {
     t_fails "guard: sending to any other number is refused"; t_says "Refused" "guard: the refusal says why"
     run msg send "not a number or a name $TOKEN" "$TOKEN nobody"
     t_fails "send: a recipient that is neither a number nor a contact exits non-zero"
+
+    # Chat ids. A group is only ever dry-run here: this suite never sends to one.
+    local one group
+    run msg send "iMessage;+;chat000000000000000001" "$TOKEN no such chat" --dry-run
+    t_fails "send: a chat id that does not exist exits non-zero"
+    t_says "there is no conversation" "send: and says there is no such conversation"
+    one="$(sql "SELECT guid FROM chat WHERE chat_identifier = '$TO' AND style = 45 LIMIT 1")"
+    run msg send "$one" "$TOKEN dry run by chat id" --dry-run --json
+    t_jq '.dryRun==true and .to==$t and (.group|not)' "send: the chat id of a conversation with one person means that person" --arg t "$TO"
+    group="$(sql "SELECT guid FROM chat WHERE style = 43 AND service_name = 'iMessage' LIMIT 1")"
+    if [ -n "$group" ]; then
+        run_private msg send "$group" "$TOKEN dry run to a group" --dry-run --json
+        t_jq '.dryRun==true and .group==true and .to==$g and (.participants|length>0)' \
+            "send: --dry-run takes a group's chat id and says who is in it" --arg g "$group"
+        run_private msg send "$group" "$TOKEN dry run to a group" --dry-run --service SMS
+        t_fails "send: a --service that is not the group's own exits non-zero"
+        run_private msg send "$group" "$TOKEN must never arrive" --service SMS
+        t_fails "guard: and so does the same send without --dry-run"
+    else
+        skip "send: --dry-run takes a group's chat id" "no group conversation in the history"
+    fi
     t_eq "$(mine)" "$before" "send: dry run, bad input and refused sends sent nothing"
     t_eq "$(strays)" "0" "guard: nothing reached any other conversation"
 }

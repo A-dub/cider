@@ -31,9 +31,9 @@ static int runTool(NSString *path, NSArray *args, NSString **output) {
     return t.terminationStatus;
 }
 
-// First row of a query as an array of NSString / NSNumber / NSData / NSNull.
-// Binds may be NSString or NSNumber. nil when there is no row.
-static NSArray *dbRow(const char *sql, NSArray *binds) {
+// The rows of a query (at most `max` of them; 0 = all), each an array of
+// NSString / NSNumber / NSData / NSNull. Binds may be NSString or NSNumber.
+static NSArray *dbRows(const char *sql, NSArray *binds, NSUInteger max) {
     sqlite3 *db = msgDB();
     if (!db) return nil;
     sqlite3_stmt *stmt = NULL;
@@ -43,9 +43,9 @@ static NSArray *dbRow(const char *sql, NSArray *binds) {
         if ([b isKindOfClass:[NSNumber class]]) sqlite3_bind_int64(stmt, (int)i + 1, [b longLongValue]);
         else sqlite3_bind_text(stmt, (int)i + 1, [[b description] UTF8String], -1, SQLITE_TRANSIENT);
     }
-    NSMutableArray *row = nil;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        row = [NSMutableArray array];
+    NSMutableArray *rows = [NSMutableArray array];
+    while ((max == 0 || rows.count < max) && sqlite3_step(stmt) == SQLITE_ROW) {
+        NSMutableArray *row = [NSMutableArray array];
         int n = sqlite3_column_count(stmt);
         for (int i = 0; i < n; i++) {
             switch (sqlite3_column_type(stmt, i)) {
@@ -57,9 +57,15 @@ static NSArray *dbRow(const char *sql, NSArray *binds) {
                 default:             [row addObject:[NSNull null]];
             }
         }
+        [rows addObject:row];
     }
     sqlite3_finalize(stmt);
-    return row;
+    return rows;
+}
+
+// First row of a query; nil when there is no row.
+static NSArray *dbRow(const char *sql, NSArray *binds) {
+    return [dbRows(sql, binds, 1) firstObject];
 }
 
 static long long dbCount(const char *sql, NSArray *binds) {
@@ -97,6 +103,111 @@ static BOOL handleAllowed(NSString *handle) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Group conversations
+//
+// A group has no single address. It is named by its chat id
+// ("iMessage;+;chat1234…"), by the identifier inside that id ("chat1234…"),
+// or by the name the group was given. Messages can keep one row per service
+// for the same group, so an identifier or a name can lead to two ids.
+// ─────────────────────────────────────────────────────────────────────────────
+
+static BOOL chatIsGroup(NSString *guid) {
+    NSArray *row = dbRow("SELECT style FROM chat WHERE guid = ?", @[guid]);
+    return row.count && [row[0] isKindOfClass:[NSNumber class]] && [row[0] longLongValue] == 43;
+}
+
+static NSString *chatService(NSString *guid) {
+    NSArray *row = dbRow("SELECT service_name FROM chat WHERE guid = ?", @[guid]);
+    if (row.count && [row[0] isKindOfClass:[NSString class]] && [row[0] length]) return row[0];
+    NSRange r = [guid rangeOfString:@";"];
+    return r.location == NSNotFound ? @"iMessage" : [guid substringToIndex:r.location];
+}
+
+static NSString *chatName(NSString *guid) {
+    NSArray *row = dbRow("SELECT display_name FROM chat WHERE guid = ?", @[guid]);
+    return (row.count && [row[0] isKindOfClass:[NSString class]] && [row[0] length]) ? row[0] : nil;
+}
+
+static NSArray *chatParticipants(NSString *guid) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSArray *r in dbRows("SELECT h.id FROM handle h JOIN chat_handle_join j ON j.handle_id = h.ROWID "
+                              "JOIN chat c ON c.ROWID = j.chat_id WHERE c.guid = ? ORDER BY h.id", @[guid], 0))
+        if ([r[0] isKindOfClass:[NSString class]]) [out addObject:r[0]];
+    return out;
+}
+
+static BOOL looksLikeChatIdentifier(NSString *s) {
+    if (![s hasPrefix:@"chat"] || s.length < 5) return NO;
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    return [[s substringFromIndex:4] rangeOfCharacterFromSet:nonDigits].location == NSNotFound;
+}
+
+// Identifiers of the groups that were given exactly this name (case does not
+// matter). A group with a row per service counts once.
+static NSArray *groupIdentifiersNamed(NSString *name) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSArray *r in dbRows("SELECT chat_identifier FROM chat WHERE style = 43 "
+                              "AND display_name = ? COLLATE NOCASE GROUP BY chat_identifier", @[name], 0))
+        if ([r[0] isKindOfClass:[NSString class]]) [out addObject:r[0]];
+    return out;
+}
+
+// The id to send to for a group's identifier: its conversation on the service
+// that was asked for, or on iMessage when none was, or else its latest one.
+static NSString *groupGuidForSend(NSString *identifier, NSString *service, NSString **why) {
+    NSArray *rows = dbRows("SELECT c.guid, c.service_name FROM chat c "
+                           "LEFT JOIN chat_message_join j ON j.chat_id = c.ROWID "
+                           "LEFT JOIN message m ON m.ROWID = j.message_id "
+                           "WHERE c.chat_identifier = ? AND c.style = 43 GROUP BY c.ROWID "
+                           "ORDER BY MAX(m.date) DESC", @[identifier], 0);
+    if (rows.count == 0) {
+        if (why) *why = [NSString stringWithFormat:@"there is no group conversation %@", identifier];
+        return nil;
+    }
+    NSString *wanted = service ?: @"iMessage";
+    for (NSArray *r in rows)
+        if ([r[1] isKindOfClass:[NSString class]] && [r[1] caseInsensitiveCompare:wanted] == NSOrderedSame) return r[0];
+    if (service) {
+        if (why) *why = [NSString stringWithFormat:@"that group has no %@ conversation", service];
+        return nil;
+    }
+    return rows[0][0];
+}
+
+static NSString *describeGroup(NSString *guid) {
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *h in chatParticipants(guid)) [names addObject:ciderContactNameForHandle(h) ?: h];
+    NSString *who = names.count ? [names componentsJoinedByString:@", "] : @"nobody else";
+    NSString *name = chatName(guid);
+    return name ? [NSString stringWithFormat:@"group \"%@\" (%@)", name, who]
+                : [NSString stringWithFormat:@"the group of %@", who];
+}
+
+// The allow-list for a whole conversation: its one address, or for a group
+// every address in it.
+static BOOL chatAllowed(NSString *guid) {
+    if (!chatIsGroup(guid)) return handleAllowed(chatHandle(guid));
+    const char *env = getenv("CIDER_MSG_ALLOW");
+    if (!env || !*env) return YES;
+    NSArray *allowed = [@(env) componentsSeparatedByString:@","];
+    NSArray *people = chatParticipants(guid);
+    if (people.count == 0) {
+        fprintf(stderr, "Refused: CIDER_MSG_ALLOW is set, and cider cannot tell who is in this group.\n");
+        return NO;
+    }
+    for (NSString *h in people) {
+        BOOL ok = NO;
+        for (NSString *part in allowed) if (ciderHandlesMatch(part, h)) { ok = YES; break; }
+        if (!ok) {
+            fprintf(stderr, "Refused: CIDER_MSG_ALLOW only permits %s, and this group includes %s.\n",
+                    env, [h UTF8String]);
+            return NO;
+        }
+    }
+    return YES;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Which conversation
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -110,15 +221,20 @@ static NSString *chatForHandle(NSString *handle) {
     return row.count ? row[0] : nil;
 }
 
-// A conversation named by: a full chat id, its number in `cider msg list`,
-// a phone number or email in any common spelling, or a contact name when
-// that name leads to exactly one conversation.
+// A conversation named by: a full chat id, a group's identifier or name, its
+// number in `cider msg list`, a phone number or email in any common spelling,
+// or a contact name when that name leads to exactly one conversation.
 NSString *msgResolveChatGUID(const char *input, NSString **why) {
     if (!input || !msgDB()) return nil;
     NSString *s = [[NSString stringWithUTF8String:input]
                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (s.length == 0) return nil;
     if ([s containsString:@";"]) return s;
+    if (looksLikeChatIdentifier(s)) {
+        NSString *guid = chatForHandle(s);
+        if (!guid && why) *why = [NSString stringWithFormat:@"there is no conversation %@", s];
+        return guid;
+    }
 
     // A short plain number is a position in the conversation list
     NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
@@ -152,7 +268,6 @@ NSString *msgResolveChatGUID(const char *input, NSString **why) {
     // A name: fine if it leads to exactly one conversation
     NSString *err = nil;
     NSArray *cands = ciderContactCandidates(s, &err);
-    if (!cands) { if (why) *why = err; return nil; }
     NSMutableArray *guids = [NSMutableArray array], *lines = [NSMutableArray array];
     for (NSDictionary *c in cands) {
         NSString *guid = chatForHandle(c[@"handle"]);
@@ -160,7 +275,24 @@ NSString *msgResolveChatGUID(const char *input, NSString **why) {
         [guids addObject:guid];
         [lines addObject:[NSString stringWithFormat:@"  %@ — %@ %@", c[@"name"], c[@"label"], c[@"handle"]]];
     }
+    // A group that was given exactly this name counts as well, and cider does
+    // not choose between a person and a group either.
+    NSArray *groups = groupIdentifiersNamed(s);
+    if (groups.count && guids.count) {
+        if (why) *why = [NSString stringWithFormat:@"\"%@\" is the name of a group and also matches a contact; "
+                         @"use the number, or the group's chat id from 'cider msg list --json':\n%@",
+                         s, [lines componentsJoinedByString:@"\n"]];
+        return nil;
+    }
     if (guids.count == 1) return guids[0];
+    if (groups.count == 1) return chatForHandle(groups[0]);
+    if (groups.count > 1) {
+        if (why) *why = [NSString stringWithFormat:@"%lu group conversations are named \"%@\"; "
+                         @"use the chat id from 'cider msg list --json' instead",
+                         (unsigned long)groups.count, s];
+        return nil;
+    }
+    if (!cands) { if (why) *why = err; return nil; }
     if (why) {
         *why = guids.count == 0
             ? [NSString stringWithFormat:@"no conversation found for \"%@\"", s]
@@ -181,7 +313,7 @@ static NSString *requireChat(const char *chatRef) {
         fprintf(stderr, "Error: there is no conversation %s\n", [guid UTF8String]);
         return nil;
     }
-    return handleAllowed(chatHandle(guid)) ? guid : nil;
+    return chatAllowed(guid) ? guid : nil;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -215,7 +347,10 @@ static void printCandidates(FILE *out, NSString *query, NSArray *cands) {
 // Turn what the person typed into one address. Returns nil with *rc set:
 // 1 = error, 2 = several people or numbers match and a choice is needed.
 // cider never chooses between two different people on its own.
-static NSString *resolveRecipient(NSString *input, NSInteger pick, NSString **shown, int *rc) {
+// When no contact matches and exactly one group was given that name, returns
+// nil with that group's identifier in *group. A name that is both a contact
+// and a group is a choice too.
+static NSString *resolveRecipient(NSString *input, NSInteger pick, NSString **shown, NSString **group, int *rc) {
     input = [input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (ciderLooksLikeHandle(input)) {
         NSString *h = ciderNormalizeHandle(input);
@@ -228,8 +363,23 @@ static NSString *resolveRecipient(NSString *input, NSInteger pick, NSString **sh
         fprintf(stderr, "Error: %s\n", [err UTF8String] ?: "could not read Contacts");
         *rc = 1; return nil;
     }
+    NSArray *groups = groupIdentifiersNamed(input);
+    if (groups.count && cands.count && pick <= 0) {
+        printCandidates(stderr, input, cands);
+        fprintf(stderr, "\"%s\" is also the name of a group. Nothing was sent. For the person use --pick N or the number; "
+                        "for the group use its chat id from 'cider msg list --json'.\n", [input UTF8String]);
+        *rc = 2; return nil;
+    }
     if (cands.count == 0) {
-        fprintf(stderr, "Error: no contact with a phone number or email matches \"%s\".\n", [input UTF8String]);
+        if (groups.count == 1 && group) { *group = groups[0]; return nil; }
+        if (groups.count > 1) {
+            fprintf(stderr, "Error: %lu group conversations are named \"%s\". Nothing was sent; "
+                            "use the chat id from 'cider msg list --json'.\n",
+                    (unsigned long)groups.count, [input UTF8String]);
+            *rc = 1; return nil;
+        }
+        fprintf(stderr, "Error: no contact with a phone number or email matches \"%s\", and no group has that name.\n",
+                [input UTF8String]);
         *rc = 1; return nil;
     }
     NSDictionary *chosen = nil;
@@ -538,22 +688,71 @@ static int sendCommon(const char *recipient, NSString *text, NSString *filePath,
     NSString *svc = normalService(service);
     if (!svc) { fprintf(stderr, "Error: --service must be iMessage or SMS.\n"); return 1; }
     if (!msgDB()) return 1;
+    NSString *asked = service ? svc : nil;      // nil when --service was not given
 
-    int rc = 1;
-    NSString *shown = nil;
-    NSString *handle = resolveRecipient(@(recipient), pick, &shown, &rc);
-    if (!handle) return rc;
+    // <who> is a person, or an existing conversation: a chat id, or a group's
+    // identifier or name. A group is sent to as that conversation, on its own
+    // service; a conversation with one person is sent to as that person.
+    NSString *who = [@(recipient) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *group = nil, *handle = nil, *shown = nil, *why = nil;
+    if ([who containsString:@";"]) {
+        if (dbCount("SELECT COUNT(*) FROM chat WHERE guid = ?", @[who]) == 0) {
+            fprintf(stderr, "Error: there is no conversation %s\n", [who UTF8String]);
+            return 1;
+        }
+        if (chatIsGroup(who)) {
+            group = who;
+            NSString *own = chatService(group);
+            if (asked && [asked caseInsensitiveCompare:own] != NSOrderedSame) {
+                fprintf(stderr, "Error: %s is that group's %s conversation. Leave --service out, or use the group's %s chat id.\n",
+                        [group UTF8String], [own UTF8String], [asked UTF8String]);
+                return 1;
+            }
+        } else {
+            if (!asked && [chatService(who) caseInsensitiveCompare:@"SMS"] == NSOrderedSame) svc = @"SMS";
+            who = chatHandle(who);
+        }
+    } else if (looksLikeChatIdentifier(who)) {
+        group = groupGuidForSend(who, asked, &why);
+        if (!group) { fprintf(stderr, "Error: %s\n", [why UTF8String]); return 1; }
+    }
+    if (!group) {
+        int rc = 1;
+        NSString *named = nil;
+        handle = resolveRecipient(who, pick, &shown, &named, &rc);
+        if (!handle && !named) return rc;
+        if (named) {
+            group = groupGuidForSend(named, asked, &why);
+            if (!group) { fprintf(stderr, "Error: %s\n", [why UTF8String]); return 1; }
+        }
+    }
+    if (group) { svc = chatService(group); shown = describeGroup(group); }
+    NSString *to = group ?: handle;
 
     NSString *what = filePath ? [filePath lastPathComponent] : text;
     if (dryRun) {
-        if (jsonOut) printf("{\"ok\":true,\"dryRun\":true,\"to\":\"%s\",\"service\":\"%s\"}\n",
-                            [jsonEscapeString(handle) UTF8String], [svc UTF8String]);
-        else printf("Would send to %s via %s: %s\n", [shown UTF8String], [svc UTF8String], [what UTF8String]);
+        if (jsonOut && group) {
+            NSMutableArray *people = [NSMutableArray array];
+            for (NSString *h in chatParticipants(group))
+                [people addObject:[NSString stringWithFormat:@"\"%@\"", jsonEscapeString(h)]];
+            printf("{\"ok\":true,\"dryRun\":true,\"to\":\"%s\",\"service\":\"%s\",\"group\":true,\"name\":\"%s\",\"participants\":[%s]}\n",
+                   [jsonEscapeString(to) UTF8String], [jsonEscapeString(svc) UTF8String],
+                   [jsonEscapeString(chatName(group) ?: @"") UTF8String], [[people componentsJoinedByString:@","] UTF8String]);
+        } else if (jsonOut) {
+            printf("{\"ok\":true,\"dryRun\":true,\"to\":\"%s\",\"service\":\"%s\"}\n",
+                   [jsonEscapeString(to) UTF8String], [svc UTF8String]);
+        } else {
+            printf("Would send to %s via %s: %s\n", [shown UTF8String], [svc UTF8String], [what UTF8String]);
+        }
         return 0;
     }
-    if (!handleAllowed(handle)) return 1;
+    if (!(group ? chatAllowed(group) : handleAllowed(handle))) return 1;
 
     if (!helperEnsure()) {
+        if (group) {
+            fprintf(stderr, "Error: sending to a group conversation needs cider's helper in Messages. Nothing was sent.\n");
+            return 1;
+        }
         fprintf(stderr, "Falling back to AppleScript…\n");
         if (appleScriptSend(handle, text, filePath, svc) != 0) return 1;
         if (jsonOut) printf("{\"ok\":true,\"to\":\"%s\",\"service\":\"%s\",\"guid\":null}\n",
@@ -563,6 +762,8 @@ static int sendCommon(const char *recipient, NSString *text, NSString *filePath,
     }
 
     NSDictionary *res = nil;
+    NSMutableDictionary *req = [NSMutableDictionary dictionaryWithDictionary:
+        group ? @{@"chat": group} : @{@"address": handle, @"service": svc}];
     if (filePath) {
         // Messages is sandboxed: hand it a copy inside its own container.
         NSString *drop = [mailboxDir() stringByAppendingPathComponent:
@@ -576,11 +777,12 @@ static int sendCommon(const char *recipient, NSString *text, NSString *filePath,
             [fm removeItemAtPath:drop error:nil];
             return 1;
         }
-        res = helperDo(@{@"action": @"send_file", @"address": handle, @"service": svc,
-                         @"path": copy, @"filename": [filePath lastPathComponent]}, 30.0);
+        [req addEntriesFromDictionary:@{@"action": @"send_file", @"path": copy, @"filename": [filePath lastPathComponent]}];
+        res = helperDo(req, 30.0);
         [fm removeItemAtPath:drop error:nil];
     } else {
-        res = helperDo(@{@"action": @"send", @"address": handle, @"service": svc, @"text": text}, 20.0);
+        [req addEntriesFromDictionary:@{@"action": @"send", @"text": text}];
+        res = helperDo(req, 20.0);
     }
     if (!res) return 1;
 
@@ -592,9 +794,21 @@ static int sendCommon(const char *recipient, NSString *text, NSString *filePath,
                 [shown UTF8String], [svc UTF8String], errCode);
         return 1;
     }
+    if (group && guid.length) {
+        // The history must show it in this group and in no other conversation
+        NSArray *row = dbRow("SELECT c.chat_identifier, c.guid, m.service FROM message m "
+                             "JOIN chat_message_join j ON j.message_id = m.ROWID "
+                             "JOIN chat c ON c.ROWID = j.chat_id WHERE m.guid = ?", @[guid]);
+        if (row.count == 3 && [row[0] isKindOfClass:[NSString class]] && ![row[0] isEqualToString:chatHandle(group)]) {
+            fprintf(stderr, "Error: Messages put the message in %s, not in the group it was meant for (%s).\n",
+                    [[row[1] description] UTF8String], [group UTF8String]);
+            return 1;
+        }
+        if (row.count == 3 && [row[2] isKindOfClass:[NSString class]] && [row[2] length]) svc = row[2];
+    }
     if (jsonOut) {
-        printf("{\"ok\":true,\"to\":\"%s\",\"service\":\"%s\",\"guid\":\"%s\",\"confirmed\":%s}\n",
-               [jsonEscapeString(handle) UTF8String], [svc UTF8String],
+        printf("{\"ok\":true,\"to\":\"%s\",\"service\":\"%s\",%s\"guid\":\"%s\",\"confirmed\":%s}\n",
+               [jsonEscapeString(to) UTF8String], [jsonEscapeString(svc) UTF8String], group ? "\"group\":true," : "",
                [jsonEscapeString(guid ?: @"") UTF8String], state == 1 ? "true" : "false");
     } else {
         printf("✓ %s %s to %s via %s%s\n  id: %s\n", state == 1 ? "Sent" : "Handed",

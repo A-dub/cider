@@ -21,11 +21,11 @@
 #include <unistd.h>
 #include <notify.h>
 
-#define VERSION "4.5.1"
+#define VERSION "4.5.2"
 #define ATTACHMENT_MARKER ((unichar)0xFFFC)
 
 // Must match CIDER_HELPER_VERSION in helper/msghelper.m
-#define CIDER_MSG_HELPER_VERSION 7
+#define CIDER_MSG_HELPER_VERSION 8
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global state (defined in core.m)

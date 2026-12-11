@@ -1938,6 +1938,8 @@ void printMsgHelp(void) {
 "  \"Ann Lee\"            Contact name (cider never guesses between people)\n"
 "  <N>                  Chat number from 'cider msg list'\n"
 "  iMessage;-;+1...     Full chat id\n"
+"  iMessage;+;chat1...  A group's chat id (shown as guid by 'list --json')\n"
+"  \"The Team\"           A group's name, when exactly one group has it\n"
 "\n"
 "Sending and everything under CHANGE go through a small helper that cider\n"
 "loads into Messages. It loads itself the first time it is needed (Messages\n"
@@ -2081,9 +2083,10 @@ void printMsgSubcommandHelp(const char *sub) {
         printf(
 "cider msg send <who> <message> [options]\n"
 "  Send a text message.\n"
-"  <who>          Phone number, email, or contact name (quote names with spaces)\n"
+"  <who>          Phone number, email, or contact name (quote names with spaces),\n"
+"                 or an existing group: its chat id or its name\n"
 "  <message>      Text to send (or pipe it on stdin)\n"
-"  --service S    iMessage (default) or SMS\n"
+"  --service S    iMessage (default) or SMS. A group's chat id already says which.\n"
 "  --pick N       When a name matches several numbers, use number N from the list\n"
 "  --dry-run      Show who it would go to, send nothing\n"
 "  --json         JSON output (includes the new message's id)\n"
@@ -2094,6 +2097,8 @@ void printMsgSubcommandHelp(const char *sub) {
 "    cider msg send 317-555-0100 \"Hey, what's up?\"\n"
 "    cider msg send \"Ann Lee\" \"Running late\"\n"
 "    cider msg send \"Ann Lee\" \"Running late\" --pick 2\n"
+"    cider msg send \"iMessage;+;chat123456789\" \"See you all at 7\"\n"
+"    cider msg send \"The Team\" \"See you all at 7\" --dry-run\n"
 "    echo \"Hello\" | cider msg send +13175550100\n"
         );
     } else if (strcmp(sub, "attach") == 0) {
